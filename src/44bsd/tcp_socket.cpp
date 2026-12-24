@@ -19,7 +19,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <common/basic_utils.h>
@@ -1051,7 +1051,8 @@ void CEmulAppCmd::Dump(FILE *fd){
         break;
 
     case tcADD_VAR :
-        fprintf(fd," tcADD_VAR id:%lu, val:%ld\n",(ulong)u.m_var.m_var_id,u.m_var.m_val);
+        fprintf(fd," tcADD_VAR id:%lu, val:%" PRId64 "\n",(ulong)u.m_var.m_var_id,
+                static_cast<int64_t>(u.m_var.m_val));
         break;
     case tcADD_TICK_VAR :
         fprintf(fd," tcADD_TICK_VAR id:%lu, dur:%lu\n",(ulong)u.m_tick_var.m_var_id,(ulong)u.m_tick_var.m_duration);

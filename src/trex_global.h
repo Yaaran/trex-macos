@@ -516,6 +516,8 @@ public:
 
 typedef struct tunnel_cfg_data_t{
     uint16_t m_vlan;
+    uint16_t m_outer_vlan = 0;
+    uint16_t m_outer_tpid = 0x8100;
     mpls_tag_t m_mpls;
     tunnel_cfg_data_t() {
         m_vlan = 0;
@@ -644,6 +646,11 @@ public:
         m_tunnel_loopback = false;
         m_tunnel_enabled = false;
         m_rx_dp_ring_size = 0;
+#ifdef __APPLE__
+        m_port_mtu = 1500;
+        std::fill_n(m_shared_port, TREX_MAX_PORTS, false);
+        std::fill_n(m_astf_hw_reta_mask, TREX_MAX_PORTS, 0);
+#endif
     }
 
     CParserOption(){
@@ -717,9 +724,22 @@ public:
     bool            m_astf_best_effort_mode;
     bool            m_tunnel_loopback;
     uint16_t        m_rx_dp_ring_size;              // Size of rings between Dp and Rx.
+#ifdef __APPLE__
+    uint16_t        m_port_mtu;                     // Effective MTU shared by all ports.
+    bool            m_shared_port[TREX_MAX_PORTS];  // Isolated exact-destination ingress.
+    uint8_t         m_astf_hw_reta_mask[TREX_MAX_PORTS]; // Zero until steering is configured.
+#endif
 
 
 public:
+    uint8_t astf_reta_mask(uint16_t client_port) const {
+#ifdef __APPLE__
+        if (m_astf_hw_reta_mask[client_port])
+            return m_astf_hw_reta_mask[client_port];
+#endif
+        return m_reta_mask;
+    }
+
     uint8_t *       get_src_mac_addr(int if_index){
         return (m_mac_addr[if_index].u.m_mac.src);
     }

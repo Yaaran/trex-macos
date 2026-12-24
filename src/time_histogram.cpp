@@ -20,7 +20,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include "utl_json.h"
 #include <rte_atomic.h>
@@ -209,11 +209,13 @@ void CTimeHistogram::Dump(FILE *fd) {
     CTimeHistogramPerPeriodData &period_elem = m_period_data[get_read_period_index()];
 
     fprintf (fd," min_delta  : %lu usec \n", (ulong)get_usec(m_min_delta));
-    fprintf (fd," cnt        : %lu \n", period_elem.get_cnt());
-    fprintf (fd," high_cnt   : %lu \n", period_elem.get_high_cnt());
+    fprintf (fd," cnt        : %" PRIu64 " \n", period_elem.get_cnt());
+    fprintf (fd," high_cnt   : %" PRIu64 " \n", period_elem.get_high_cnt());
     fprintf (fd," max_d_time : %lu usec\n", (ulong)get_usec(m_max_dt));
     fprintf (fd," sliding_average    : %lu usec\n", (ulong)get_average_latency());
-    fprintf (fd," precent    : %.1f %%\n",(100.0*(double)period_elem.get_high_cnt()/(double)period_elem.get_cnt()));
+    const double percent = period_elem.get_cnt() ?
+        100.0 * period_elem.get_high_cnt() / period_elem.get_cnt() : 0.0;
+    fprintf (fd," precent    : %.1f %%\n", percent);
 
     fprintf (fd," histogram \n");
     fprintf (fd," -----------\n");

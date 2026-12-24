@@ -25,7 +25,7 @@
 #include <stdint.h>
 #include <unordered_map>
 #include "common/base64.h"
-#include "bpf_api.h"
+#include "trex_capture.h"
 
 #include "trex_pkt.h"
 #include "trex_rx_feature_api.h"
@@ -35,7 +35,6 @@
 #include "stl/trex_stl_tpg.h"
 
 class CPortLatencyHWBase;
-class BPFFilter;
 
 enum rx_pkt_action_t {
     RX_PKT_NOOP,
@@ -160,6 +159,12 @@ private:
     void         *m_zeromq_ctx;
     void         *m_zeromq_socket;
 
+    // Updated and sampled on the RX core, once per capture-port session.
+    uint64_t m_to_endpoint_packets = 0;
+    uint64_t m_to_endpoint_drops = 0;
+    uint64_t m_from_endpoint_packets = 0;
+    uint64_t m_from_endpoint_drops = 0;
+
     /* Buffer for receiving ZeroMQ packet */
     uint8_t m_buffer_zmq[MAX_MTU_SIZE];
 };
@@ -190,7 +195,7 @@ private:
     bool                 m_is_wireless_side;
     char                *m_pkt_data_ptr;
     uint16_t             m_new_ip_length;
-    bpf_h                m_wired_bpf_filter;
+    BPFFilter            m_wired_bpf_filter;
     int                  rc;
     EthernetHeader      *m_ether;
     IPHeader            *m_ipv4;

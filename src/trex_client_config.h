@@ -196,6 +196,15 @@ public:
 
 class ClientCfgExt;
 
+// ASTF keys each client by the low 32 bits of its address. Keep the
+// remaining bits and optional second VLAN with the client, not each flow.
+struct ClientTopo {
+    uint16_t outer_vlan = 0;
+    uint16_t outer_tpid = 0x8100;
+    bool ipv6_only = false;
+    uint8_t prefix[12] = {};
+};
+
 /**
  * single client config
  *
@@ -238,6 +247,7 @@ public:
  public:
     ClientCfgDirBase  m_initiator;
     ClientCfgDirBase  m_responder;
+    ClientTopo        m_topo;
     tunnel_cntxt_t    m_tunnel_ctx;
     bool              m_is_set;
 };
@@ -321,6 +331,7 @@ public:
         
         info.m_initiator = m_cfg.m_initiator;
         info.m_responder = m_cfg.m_responder;
+        info.m_topo = m_topo;
         info.update(index, &m_cfg);
 
     }
@@ -331,6 +342,7 @@ public:
     uint32_t    m_ip_end;
 
     ClientCfgExt m_cfg;
+    ClientTopo   m_topo;
 
     uint32_t    m_count;
 

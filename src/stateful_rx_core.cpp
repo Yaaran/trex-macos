@@ -19,6 +19,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+#include <inttypes.h>
 #include "bp_sim.h"
 #include "utl_json.h"
 #include "trex_watchdog.h"
@@ -94,7 +95,7 @@ void CLatencyPktInfo::Create(class CLatencyPktMode *m_l_pkt_info){
     m_pkt_indication.m_is_ipv6 = false;
     m_pkt_indication.m_is_ipv6_converted = false;
 
-    m_pkt_indication.l4.m_icmp=(ICMPHeader *)m_packet->raw+14+20;
+    m_pkt_indication.l4.m_icmp=(ICMPHeader *)(m_packet->raw+14+20);
     m_pkt_indication.m_payload=(uint8_t *)m_packet->raw+14+20+16;
     m_pkt_indication.m_payload_len=0;
     m_pkt_indication.m_packet_padding=4;
@@ -240,8 +241,13 @@ void CCPortLatency::reset_seq(){
     m_icmp_rx_seq=0;
 }
 
-void CCPortLatency::reset(){
-    m_rx_seq    =m_tx_seq;
+void CCPortLatency::reset(bool after_warmup){
+    // Masked or request/reply probes can advance each side independently.
+    // A dummy partner never sends: keep the sequence observed on the wire.
+    if (!after_warmup)
+        m_rx_seq = m_tx_seq;
+    else if (!has_dummy_port_in_pair())
+        m_rx_seq = m_rx_port->m_tx_seq;
     m_pad       = 0;
     m_tx_pkt_err=0;
     m_tx_pkt_ok =0;
@@ -258,6 +264,7 @@ void CCPortLatency::reset(){
     m_length_error=0;
     m_no_ipv4_option=0;
     m_hist.Reset();
+    m_jitter.reset();
 }
 
 static uint8_t nat_is_port_can_send(uint8_t port_id){
@@ -314,7 +321,7 @@ void CCPortLatency::update_packet(rte_mbuf_t * m, int port_id){
     /* update mac addr dest/src 12 bytes */
     memcpy(p,CGlobalInfo::m_options.get_dst_src_mac_addr(m_id),12);
     //in tunnel mode the dynfield_ptr should hold the tunnel context in non tunnel mode the tunnel context is nullptr
-    m->dynfield_ptr = m_tunnel_ctx;
+    trex_mbuf_tunnel(m) = m_tunnel_ctx;
 
     latency_header * h=(latency_header *)(p+m_payload_offset);
     h->magic = (LATENCY_MAGIC | m_id)+ (m_epoc<<8);
@@ -363,7 +370,7 @@ void CCPortLatency::dump_json(std::string & json ){
 void CCPortLatency::DumpShort(FILE *fd){
 
 //	m_hist.update(); <- moved to CLatencyManager::update()
-    fprintf(fd,"%8lu,%8lu,%10lu,%5lu,",
+    fprintf(fd,"%8" PRIu64 ",%8" PRIu64 ",%10" PRIu64 ",%5" PRIu64 ",",
                     m_tx_pkt_ok,
                     m_pkt_ok,
                     m_rx_check,
@@ -485,8 +492,13 @@ void CCPortLatency::reset_learn() {
 }
 
 bool CCPortLatency::check_packet(rte_mbuf_t * m,CRx_check_header * & rx_p) {
+    rx_p = nullptr;
     CSimplePacketParser parser(m);
     if ( !parser.Parse()  ) {
+#ifdef __APPLE__
+        if (get_is_stateful())
+            return true;  // Unfiltered STF queues also carry non-IP traffic.
+#endif
         m_unsup_prot++;  // Unsupported protocol
         return (false);
     }
@@ -509,11 +521,12 @@ bool CCPortLatency::check_packet(rte_mbuf_t * m,CRx_check_header * & rx_p) {
     uint16_t vlan_offset=parser.m_vlan_offset;
     uint8_t *p=rte_pktmbuf_mtod(m, uint8_t*);
 
-    rx_p = (CRx_check_header *)0;
+    const size_t available = m->data_len - (parser.m_l4 - p);
+    bool is_latency_pkt = c_l_pkt_mode->IsLatencyPkt(parser.m_ipv4) &&
+        available >= c_l_pkt_mode->l4_header_len() + sizeof(latency_header) &&
+        IsLatencyPkt(parser.m_l4 + c_l_pkt_mode->l4_header_len(), m_epoc);
 
-    bool is_lateancy_pkt =  c_l_pkt_mode->IsLatencyPkt(parser.m_ipv4) & IsLatencyPkt(parser.m_l4 + c_l_pkt_mode->l4_header_len(),m_epoc);
-
-    if (!is_lateancy_pkt) {
+    if (!is_latency_pkt) {
         if (!m_handle_none_latency) {
             /* nothing todo */
             return true;
@@ -527,17 +540,28 @@ bool CCPortLatency::check_packet(rte_mbuf_t * m,CRx_check_header * & rx_p) {
         if ( parser.m_ipv6 ) {
             /* if we have ipv6 packet */
             if (parser.m_protocol == RX_CHECK_V6_OPT_TYPE) {
-                if ( get_is_rx_check_mode() ){
+                if (get_is_rx_check_mode() && available >= RX_CHECK_LEN &&
+                    parser.m_l4[1] == RX_CHECK_V6_OPT_LEN) {
                     m_rx_check++;
                     rx_p=(CRx_check_header *)((uint8_t*)parser.m_ipv6  +IPv6Header::DefaultSize);
                     return (true);
                 }
 
             }
+#ifdef __APPLE__
+            // Without a hardware filter the STF RX core also sees ordinary
+            // IPv6 data packets, including flows not sampled by rx-check.
+            if (get_is_stateful())
+                return true;
+#endif
             m_seq_error++;
            return (false);
         }
 
+        if (CGlobalInfo::is_learn_mode() &&
+            ((parser.m_protocol == IPPROTO_TCP && available < TCP_HEADER_LEN) ||
+             (parser.m_protocol == IPPROTO_UDP && available < UDP_HEADER_LEN)))
+            return false;
         uint8_t opt_len = parser.m_ipv4->getOptionLen();
         uint8_t *opt_ptr = parser.m_ipv4->getOption();
         /* Process IP option header(s) */
@@ -574,6 +598,13 @@ bool CCPortLatency::check_packet(rte_mbuf_t * m,CRx_check_header * & rx_p) {
                     opt_ptr += CNatOption::noOPTION_LEN;
                     break;
             default:
+#ifdef __APPLE__
+                    // TRex inserts its own options before any captured options.
+                    if (get_is_stateful()) {
+                        opt_len = 0;
+                        break;
+                    }
+#endif
                     m_seq_error++;
                     return (false);
             } // End of switch
@@ -676,6 +707,12 @@ bool CLatencyManager::Create(CLatencyManagerCfg *cfg){
                            );
         if ( !CGlobalInfo::m_options.m_dummy_port_map[i] ) {
             m_port_ids.push_back(i);
+#ifdef __APPLE__
+            // The whole probe-only interval is measured, even when it fits
+            // in one reporting period. Explicit warm-up is discarded separately.
+            if (CGlobalInfo::m_options.preview.getOnlyLatency() || CGlobalInfo::m_options.m_latency_prev)
+                lp->m_port.m_hist.set_hot_max_cnt(0);
+#endif
         }
     }
     m_cps= cfg->m_cps;
@@ -706,7 +743,7 @@ bool CLatencyManager::Create(CLatencyManagerCfg *cfg){
 void  CLatencyManager::send_pkt_all_ports(){
     m_start_time = os_get_hr_tick_64();
     for (auto &i: m_port_ids) {
-        if ( m_port_mask & (1<<i)  ){
+        if ( m_port_mask & (UINT32_C(1)<<i)  ){
             CLatencyManagerPerPort * lp=&m_ports[i];
             if (lp->m_port.can_send_packet(i%2) ){
                 rte_mbuf_t * m=m_pkt_gen.generate_pkt(i,lp->m_port.external_nat_ip(),
@@ -816,6 +853,16 @@ void  CLatencyManager::wait_for_rx_dump(){
 
 void CLatencyManager::handle_rx_pkt(CLatencyManagerPerPort * lp,
                                     rte_mbuf_t * m){
+#if defined(__APPLE__) && !defined(TREX_SIM)
+    if (get_is_stateful()) {
+        const bool inspect = CGlobalInfo::is_learn_mode() || get_is_rx_check_mode() ||
+                             CGlobalInfo::m_options.is_latency_enabled();
+        if (!inspect || (m->nb_segs > 1 && m->data_len < 128 && rte_pktmbuf_linearize(m) != 0)) {
+            rte_pktmbuf_free(m);
+            return;
+        }
+    }
+#endif
     CRx_check_header *rxc = NULL;
 
 #if 0
@@ -868,7 +915,7 @@ void  CLatencyManager::reset(){
 
     for (auto &i: m_port_ids) {
         CLatencyManagerPerPort * lp=&m_ports[i];
-        lp->m_port.reset();
+        lp->m_port.reset(true);
     }
 
 }
@@ -934,8 +981,62 @@ void CLatencyManager::handle_rx_msgs(){
 }
 
 
+#ifdef __APPLE__
+void CLatencyManager::run_probes(double seconds, bool (*cancelled)()) {
+    // Without generating workers, this thread owns direct TX and all RX
+    // queues. Drive probes by elapsed time, not the scheduler's event count.
+    m_is_active = true;
+    const double begin = now_sec();
+    const double end = begin + seconds;
+    uint64_t sent = 0;
+    while (!cancelled()) {
+        const double now = now_sec();
+        if (now >= end)
+            break;
+        if (now >= begin + sent * m_delta_sec) {
+            send_pkt_all_ports();
+            ++sent;
+        }
+        if (!try_rx())
+            rte_pause_or_delay_lowend();
+    }
+    const double deadline = now_sec() + 0.01;
+    while (now_sec() < deadline) {
+        if (!try_rx())
+            rte_pause_or_delay_lowend();
+    }
+    m_is_active = false;
+}
+
+// A probe is counted when the RX core enqueues it. The first worker for a
+// pair may have finished before the RX core stops. Release undelivered
+// messages after both sides have stopped and exclude unsent probes from TX.
+void CLatencyManager::discard_queued_packets() {
+    handle_rx_msgs();
+    auto *messages = CMsgIns::Ins()->getRxDp();
+    for (unsigned i = 0; i < CMsgIns::Ins()->get_num_threads(); ++i) {
+        auto *ring = messages->getRingCpToDp(i);
+        CGenNode *node;
+        while (ring->Dequeue(node) == 0) {
+            auto *msg = reinterpret_cast<CGenNodeMsgBase *>(node);
+            if (msg->m_msg_type == CGenNodeMsgBase::LATENCY_PKT) {
+                auto *pkt = static_cast<CGenNodeLatencyPktInfo *>(msg);
+                if (pkt->m_update_ts) {
+                    const unsigned port = 2 * (i % (m_max_ports / 2)) + pkt->m_dir;
+                    --m_ports[port].m_port.m_tx_pkt_ok;
+                }
+                rte_pktmbuf_free(pkt->m_pkt);
+            }
+            CGlobalInfo::free_node(node);
+        }
+    }
+}
+#endif
+
 void  CLatencyManager::start(int iter, bool activate_watchdog) {
+#ifndef __APPLE__
     m_do_stop   = false;
+#endif
     m_is_active = true;
     int cnt     = 0;
 
@@ -1042,6 +1143,18 @@ void  CLatencyManager::start(int iter, bool activate_watchdog) {
         }
         cnt++;
     }
+
+#ifdef __APPLE__
+    if (get_is_stateful()) {
+        // The last TX burst can arrive between the final poll and stop().
+        // One empty rotation covers every queue. Bound the drain on busy links.
+        const unsigned queues = CGlobalInfo::m_options.preview.getCores();
+        const double deadline = now_sec() + 0.01;
+        unsigned idle = 0;
+        while (idle < queues && now_sec() < deadline)
+            idle = try_rx() ? 0 : idle + 1;
+    }
+#endif
 
     /* free all nodes in the queue */
     while (!m_p_queue.empty()) {

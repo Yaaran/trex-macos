@@ -29,6 +29,17 @@ limitations under the License.
 #include <rte_ring.h>
 #include <queue>
 
+static inline unsigned trex_ring_flags(uint16_t count, bool sp, bool sc) {
+    unsigned flags = (sp ? RING_F_SP_ENQ : 0) | (sc ? RING_F_SC_DEQ : 0);
+#ifdef __APPLE__
+    // Both the RX/DP message ring and the ASTF redirect ring can inherit
+    // a PMD descriptor count that is not a valid native DPDK ring size.
+    if (count == 1 || !rte_is_power_of_2(count))
+        flags |= RING_F_EXACT_SZ;
+#endif
+    return flags;
+}
+
 class CRingSp {
 public:
     CRingSp(){
@@ -36,10 +47,7 @@ public:
     }
 
     bool Create(std::string name, uint16_t cnt, int socket_id) {
-        m_ring = rte_ring_create((char *)name.c_str(),
-                               cnt,
-                               socket_id,
-                               RING_F_SP_ENQ | RING_F_SC_DEQ);
+        m_ring = rte_ring_create(name.c_str(), cnt, socket_id, trex_ring_flags(cnt, true, true));
         assert(m_ring);
         return(true);
     }
@@ -200,14 +208,12 @@ public:
 
     /**
      * Create a new ring named *name* in memory.
-     * The new ring size is set to *count*, which must be a power of
-     * two. Water marking is disabled by default. The real usable ring size
-     * is *count-1* instead of *count* to differentiate a free ring from an
-     * empty ring.
+     * Native power-of-two rings have *count-1* usable entries. Darwin
+     * also accepts other descriptor counts using exact-size rings.
      * @param name
      *   The name of the ring.
      * @param count
-     *   The size of the ring (must be a power of 2).
+     *   The size of the ring.
      * @param socket_id
      *   The *socket_id* argument is the socket identifier in case of
      *   NUMA. The value can be *SOCKET_ID_ANY* if there is no NUMA
@@ -220,10 +226,7 @@ public:
      *   True if the ring was created successfully. It asserts otherwise.
      */
     bool Create(std::string name, uint16_t count, int socket_id, bool sp, bool sc) {
-        unsigned sp_flag = sp & RING_F_SP_ENQ;
-        unsigned sc_flag = sc & RING_F_SC_DEQ;
-        unsigned flags = sp_flag | sc_flag;
-        m_ring = rte_ring_create((char *)name.c_str(), count, socket_id, flags);
+        m_ring = rte_ring_create(name.c_str(), count, socket_id, trex_ring_flags(count, sp, sc));
         assert (m_ring);
         return true;
     }

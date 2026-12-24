@@ -21,8 +21,12 @@ limitations under the License.
 
 #include "bpf_api.h"
 
+#ifdef __APPLE__
+#include <pcap.h>
+#else
 #include "pcap-int.h"
 #include <pcap/bpf.h>
+#endif
 #include <stdlib.h>
 #include <assert.h>
 
@@ -75,8 +79,13 @@ bpf_run(bpf_h bpf, const char *buffer, uint32_t len) {
     assert(buffer);
     assert(len > 0);
     
+#ifdef __APPLE__
+    const struct pcap_pkthdr hdr = { .caplen = len, .len = len };
+    return pcap_offline_filter(program, &hdr, (const u_char *)buffer);
+#else
     const struct bpf_insn *fcode = program->bf_insns;
     return bpf_filter(fcode, buffer, len, len);
+#endif
 }
 
 #ifdef TREX_USE_BPFJIT

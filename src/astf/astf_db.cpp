@@ -2,6 +2,7 @@
    Hanoh 
 */
 
+#include <cstdlib>
 #include <iostream>
 #include <unordered_set>
 #include <string>
@@ -48,8 +49,13 @@ void CAstfDB::Create(){
     m_client_config_info=0;
     if (m_validator == nullptr) {
         m_validator = new CAstfJsonValidator();
-        if (!m_validator->Create("astf_schema.json")) {
-            printf("Could not create ASTF validator using file astf_schema.json\n");
+        const char *schema = "astf_schema.json";
+#ifdef __APPLE__
+        if (const char *path = std::getenv("TREX_ASTF_SCHEMA"))
+            schema = path;
+#endif
+        if (!m_validator->Create(schema)) {
+            fprintf(stderr, "Could not create ASTF validator using file %s\n", schema);
             exit(-1);
         }
     }
@@ -107,17 +113,10 @@ CAstfDB* CAstfDB::instance() {
 void CAstfDB::free_instance(profile_id_t profile_id) {
     if ( m_instances.find(profile_id) != m_instances.end() ){
         auto inst = m_instances[profile_id];
-        delete inst;
         m_instances.erase(profile_id);
+        delete inst; // Delete() releases the validator when the last instance is gone.
     }
 }
-
-
-bool CAstfDB::validate_profile(Json::Value profile,std::string & err){
-    bool res=m_validator->validate_profile(profile, err);
-    return (res);
-}
-
 
 
 double CAstfDB::cps_factor(double cps){
@@ -292,12 +291,13 @@ bool CAstfDB::set_profile_one_msg(const std::string &msg, std::string & err){
         return false;
     }
 
-    // Disable verification on too large profiles (empiric size of sfr_full.py * 5)
-    if ( msg.size() > 25e6 ) {
+    // Keep the interactive size shortcut. Batch preflight must validate
+    // references before EAL opens the configured devices, even for large files.
+    if (msg.size() > 25e6 && get_op_mode() != OP_MODE_ASTF_BATCH) {
         return true;
     }
 
-    return validate_profile(m_val, err);
+    return m_validator->validate_profile(m_val, err);
 }
 
 
@@ -1284,7 +1284,8 @@ CAstfTemplatesRW *CAstfDB::get_db_template_rw(uint8_t socket_id, CTupleGenerator
     uint16_t rss_thread_id, rss_thread_max;
     fill_rss_vals(thread_id, rss_thread_id, rss_thread_max);
     if ( rss_thread_max > 1 ) {
-        g_gen->set_astf_rss_mode(rss_thread_id ,rss_thread_max, CGlobalInfo::m_options.m_reta_mask); /* configure the generator */
+        g_gen->set_astf_rss_mode(rss_thread_id, rss_thread_max,
+                                 CGlobalInfo::m_options.astf_reta_mask(dual_port_id * 2));
     }
 
     uint32_t active_flows_per_core;

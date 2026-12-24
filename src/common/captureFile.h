@@ -175,6 +175,9 @@ public:
 
     virtual bool ReadPacket(CCapPktRaw * lpPacket)=0;
 
+    // Distinguish a malformed record from a clean end of capture.
+    bool read_error() const { return m_read_error; }
+    bool is_ethernet() const { return m_ethernet; }
     
     /* by default all reader reads one packet
        and gives the feature one packet
@@ -193,6 +196,8 @@ public:
     virtual capture_type_e get_type() = 0;
 
 protected:
+    bool        m_read_error = false;
+    bool        m_ethernet = true;
     int 		m_loops;
     uint64_t 	m_file_size;
 };

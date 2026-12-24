@@ -32,23 +32,42 @@ limitations under the License.
 #include <pcapng_proto.h>
 #endif
 
-#include <linux/limits.h>   // PATH_MAX
+#include <algorithm>
+#include <chrono>
+#include <future>
+#include <limits.h>         // PATH_MAX
+#include <fcntl.h>
 #include <unistd.h>         // getcwd()
 #include <sys/stat.h>
-#include <thread>
 
+// Only the RX core schedules cleanup during operation. After the workers
+// stop, reset() drains the remaining jobs before the engine exits.
+static std::vector<std::future<void>> endpoint_cleanup;
+
+template <typename Function, typename Arg>
+static void defer_cleanup(Function fn, Arg arg) {
+    auto finished = [](std::future<void> &job) {
+        return job.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    };
+    endpoint_cleanup.erase(std::remove_if(endpoint_cleanup.begin(), endpoint_cleanup.end(), finished),
+                           endpoint_cleanup.end());
+    try {
+        endpoint_cleanup.emplace_back(std::async(std::launch::async, fn, arg));
+    } catch (const std::system_error &) {
+        // If another thread cannot be started, still release the resource.
+        fn(arg);
+    }
+}
 
 class FileWriter: public EndpointWriter {
-    FILE *m_file_handler;
+    FILE *m_file_handler = nullptr;
     std::string m_filepath_tmp;
 
 public:
     virtual ~FileWriter() {
         close();
         if (!m_filepath_tmp.empty()) {
-            /* thread trick is to avoid watchdog during removing large size file */
-            std::thread([](std::string file){ remove(file.c_str()); }, m_filepath_tmp).detach();
-            m_filepath_tmp.clear();
+            defer_cleanup([](const std::string &file) { unlink(file.c_str()); }, m_filepath_tmp);
         }
     }
 
@@ -63,29 +82,37 @@ public:
         if (filepath.empty() || filepath[0] != '/') {
             /* convert to absolute path */
             char cpath[PATH_MAX];
-            std::ignore = getcwd(cpath, PATH_MAX);
+            if (!getcwd(cpath, sizeof(cpath))) {
+                err = "cannot resolve capture directory: " + std::string(strerror(errno));
+                return false;
+            }
             filepath = std::string(cpath) + "/" + filepath;
         }
-        if (filepath.substr(filepath.length()-1) == "/") {
-            /* generate internal temporary filename when it is not specified */
-            std::ostringstream filename;
-            filename << "endpoint_" << reinterpret_cast<intptr_t>(this);
 
-            filepath += filename.str();
-            /* save path to remove later automatically */
-            m_filepath_tmp = filepath;
+        const bool temporary = filepath.back() == '/';
+        int fd;
+        if (temporary) {
+            filepath += "endpoint_XXXXXX";
+            fd = mkstemp(&filepath[0]);
+        } else {
+            fd = open(filepath.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
         }
-
-        struct stat buffer;
-        if (stat(filepath.c_str(), &buffer) == 0) {
-            err = "file '" + filepath + "' already exists.";
+        if (fd < 0) {
+            err = "cannot create capture file '" + filepath + "': " + strerror(errno);
             return false;
         }
 
-        m_file_handler = fopen(filepath.c_str(), "wb");
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
+            m_file_handler = fdopen(fd, "wb");
+        }
         if (!m_file_handler) {
-            err = "create file '" + filepath + "' faild - " + std::to_string(errno);
+            err = "cannot open capture file '" + filepath + "': " + strerror(errno);
+            ::close(fd);
+            unlink(filepath.c_str());
             return false;
+        }
+        if (temporary) {
+            m_filepath_tmp = filepath;
         }
         setbuf(m_file_handler, NULL);
 
@@ -100,8 +127,7 @@ public:
 
     virtual void close() {
         if (m_file_handler) {
-            /* this trick is to avoid watchdog during closing large size file */
-            std::thread([](FILE* fp){ fclose(fp); }, m_file_handler).detach();
+            defer_cleanup([](FILE *fp) { fclose(fp); }, m_file_handler);
             m_file_handler = nullptr;
         }
     }
@@ -118,8 +144,8 @@ public:
 
 
 class ZmqWriter: public EndpointWriter {
-    void *m_zeromq_ctx;
-    void *m_zeromq_socket;
+    void *m_zeromq_ctx = nullptr;
+    void *m_zeromq_socket = nullptr;
 
 public:
     virtual ~ZmqWriter() {
@@ -150,7 +176,9 @@ public:
             return false;
         }
 
-        int linger = 0;
+        // A successful zmq_send only queues the block. Allow the I/O thread
+        // to finish the last block even when the capture stops immediately.
+        int linger = 500;
         zmq_setsockopt(m_zeromq_socket, ZMQ_LINGER, &linger, sizeof(linger));
 
         if ( zmq_connect(m_zeromq_socket, endpoint.c_str()) != 0 ) {
@@ -174,7 +202,9 @@ public:
             m_zeromq_socket = nullptr;
         }
         if ( m_zeromq_ctx ) {
-            zmq_ctx_term(m_zeromq_ctx);
+            // Like FileWriter, keep a potentially blocking close off the RX
+            // core. The socket's bounded linger also covers a missing reader.
+            defer_cleanup([](void *ctx) { zmq_ctx_term(ctx); }, m_zeromq_ctx);
             m_zeromq_ctx = nullptr;
         }
     }
@@ -206,7 +236,7 @@ EndpointBuffer::~EndpointBuffer() {
 }
 
 uint32_t EndpointBuffer::available_size() const {
-    return ENDPOINT_BUFFER_SIZE - m_reserved;
+    return m_sealed ? 0 : ENDPOINT_BUFFER_SIZE - m_reserved;
 }
 
 uint8_t* EndpointBuffer::reserve_block(uint32_t size) {
@@ -277,28 +307,26 @@ uint64_t CaptureEndpoint::get_timestamp_ns() const {
 }
 
 uint8_t *
-CaptureEndpoint::allocate_block(uint32_t size) {
+CaptureEndpoint::allocate_block(uint32_t size, EndpointBuffer *&buffer) {
     std::unique_lock<std::mutex> ulock(m_lock);
 
     if (m_buffers.empty() || size > m_buffers.back()->available_size()) {
         m_buffers.push_back(new EndpointBuffer());
     }
 
-    return m_buffers.back()->reserve_block(size);
+    buffer = m_buffers.back();
+    return buffer->reserve_block(size);
 }
 
 void
-CaptureEndpoint::finalize_block(uint8_t* block, uint32_t size, uint32_t bytes) {
+CaptureEndpoint::finalize_block(EndpointBuffer *buffer, uint32_t size, uint32_t bytes, uint64_t timestamp_ns) {
     std::unique_lock<std::mutex> ulock(m_lock);
 
-    for(auto it = m_buffers.rbegin(); it != m_buffers.rend(); ++it) {
-        if ((*it)->has_reserved(block)) {
-            (*it)->consume_block(size);
-            break;
-        }
-    }
+    buffer->consume_block(size);
+    m_timestamp_last = timestamp_ns;
     m_packet_count += 1;
     m_packet_bytes += bytes;
+    m_stream_bytes += size;
 }
 
 bool
@@ -314,7 +342,7 @@ CaptureEndpoint::Init(const CaptureFilter& filter, std::string &err) {
         } else if (option == "pcapng") {
             m_format = PCAPNG;
         } else {
-            err = "upsuported format: " + option;
+            err = "unsupported format: " + option;
             return false;
         }
         m_endpoint = m_endpoint.substr(0, optpos);
@@ -377,7 +405,9 @@ pcapng_add_option(struct pcapng_option *popt, uint16_t code,
 {
     popt->code = code;
     popt->length = len;
-    memcpy(popt->data, data, len);
+    if (len) {
+        memcpy(popt->data, data, len);
+    }
 
     return (struct pcapng_option *)((uint8_t *)popt + pcapng_optlen(len));
 }
@@ -426,7 +456,7 @@ pcapng_idb(uint8_t* buf, uint32_t snaplen) {
             .block_length = len,
             .link_type = 1,         /* DLT_EN10MB - Ethernet */
             .reserved = 0,
-            .snap_len = (uint32_t) (snaplen ? snaplen: 2000),
+            .snap_len = (uint32_t) (snaplen ? snaplen : UINT16_MAX),
     };
 
     /* clone block_length */
@@ -451,13 +481,14 @@ CaptureEndpoint::write_header() {
         header.version_minor  = 0x0004;
         header.thiszone       = 0;
         header.sigfigs        = 0;
-        header.snaplen        = 2000;
+        header.snaplen        = m_snaplen ? m_snaplen : UINT16_MAX;
         header.linktype       = 1;
 
         int rc = m_writer->write(&header, sizeof(header));
         if (rc != sizeof(header)) {
             return false;
         }
+        m_stream_bytes = sizeof(header);
     }
 #ifdef ENDPOINT_PCAPNG
     else if (m_format == PCAPNG) {
@@ -476,27 +507,11 @@ CaptureEndpoint::write_header() {
         if (rc != len) {
             return false;
         }
+        m_stream_bytes = len;
     }
 #endif /* ENDPOINT_PCAPNG */
 
     return true;
-}
-
-static int
-copy_packet_data(uint8_t *dest, const rte_mbuf_t *m, uint32_t caplen) {
-    int index = 0;
-
-    for (const rte_mbuf_t *it = m; it != NULL && (index < caplen); it = it->next) {
-        int copy_len = caplen - index;
-        copy_len = (copy_len > it->data_len) ? it->data_len: copy_len;
-
-        const uint8_t *src = rte_pktmbuf_mtod(it, const uint8_t *);
-        memcpy(dest + index, src, copy_len);
-
-        index += copy_len;
-    }
-
-    return index;
 }
 
 #ifdef ENDPOINT_PCAPNG
@@ -528,22 +543,23 @@ CaptureEndpoint::write_packet(const rte_mbuf_t *m, int port, TrexPkt::origin_e o
 
     uint32_t pktlen = m->pkt_len;
     uint32_t caplen = (m_snaplen && m_snaplen < pktlen) ? m_snaplen: pktlen;
+    EndpointBuffer *buffer;
 
     if (m_format == PCAP) {
-        uint8_t* block = allocate_block(sizeof(sf_pkthdr_t) + caplen);
-
-        sf_pkthdr_t* pkthdr = (sf_pkthdr_t*) block;
-        pkthdr->len = pktlen;
-        pkthdr->caplen = caplen;
-        pkthdr->ts.msec = timestamp_us % USEC_PER_SEC;
-        pkthdr->ts.sec  = timestamp_us / USEC_PER_SEC;
-
-        uint32_t len = sizeof(*pkthdr);
+        // PCAP records have no padding. Odd snapshots misalign the next header.
+        sf_pkthdr_t pkthdr;
+        pkthdr.len = pktlen;
+        pkthdr.caplen = caplen;
+        pkthdr.ts.msec = timestamp_us % USEC_PER_SEC;
+        pkthdr.ts.sec  = timestamp_us / USEC_PER_SEC;
+        uint8_t* block = allocate_block(sizeof(pkthdr) + caplen, buffer);
+        memcpy(block, &pkthdr, sizeof(pkthdr));
+        uint32_t len = sizeof(pkthdr);
 
         /* add packet data */
-        len += copy_packet_data(block + len, m, caplen);
+        len += mbuf_to_buffer(block + len, m, caplen);
 
-        finalize_block(block, len, pktlen);
+        finalize_block(buffer, len, pktlen, timestamp_ns);
     }
 #ifdef ENDPOINT_PCAPNG
     else if (m_format == PCAPNG) {
@@ -551,7 +567,7 @@ CaptureEndpoint::write_packet(const rte_mbuf_t *m, int port, TrexPkt::origin_e o
         uint32_t optlen = flags ? pcapng_optlen(sizeof(flags)) : 0;
         uint32_t size = pcapng_packet_block_length(caplen, optlen);
 
-        uint8_t* block = allocate_block(size);
+        uint8_t* block = allocate_block(size, buffer);
 
         /* fill header */
         struct pcapng_enhance_packet_block* epb = (struct pcapng_enhance_packet_block*) block;
@@ -567,8 +583,10 @@ CaptureEndpoint::write_packet(const rte_mbuf_t *m, int port, TrexPkt::origin_e o
         uint32_t len = sizeof(*epb);
 
         /* add packet data */
-        caplen = copy_packet_data(block + len, m, caplen);
-        len += RTE_ALIGN(caplen, sizeof(uint32_t));
+        caplen = mbuf_to_buffer(block + len, m, caplen);
+        uint32_t padded = RTE_ALIGN(caplen, sizeof(uint32_t));
+        memset(block + len + caplen, 0, padded - caplen);
+        len += padded;
 
         /* add options */
         if (flags) {
@@ -582,11 +600,9 @@ CaptureEndpoint::write_packet(const rte_mbuf_t *m, int port, TrexPkt::origin_e o
         len += sizeof(uint32_t);
 
         assert(len == size);
-        finalize_block(block, len, pktlen);
+        finalize_block(buffer, len, pktlen, timestamp_ns);
     }
 #endif /* ENDPOINT_PCAPNG */
-
-    m_timestamp_last = timestamp_ns;
 }
 
 void
@@ -602,6 +618,7 @@ CaptureEndpoint::to_json_status(Json::Value &output) const {
 
     output["count"] = get_packet_count();   // total packets in endpoint and buffers
     output["bytes"] = get_packet_bytes();   // total original bytes
+    output["stream_bytes"] = Json::UInt64(m_stream_bytes);
     output["limit"] = get_packet_limit();
     output["snaplen"] = get_snaplen();
 
@@ -610,6 +627,7 @@ CaptureEndpoint::to_json_status(Json::Value &output) const {
 
 int
 CaptureEndpoint::flush_buffer(bool all) {
+    std::unique_lock<std::mutex> ulock(m_lock);
     if (m_buffers.empty()) {
         return 0;
     }
@@ -618,8 +636,6 @@ CaptureEndpoint::flush_buffer(bool all) {
         (get_timestamp_ns() - m_timestamp_last < NSEC_PER_SEC/2)) {
         return 0;
     }
-
-    std::unique_lock<std::mutex> ulock(m_lock);
 
     EndpointBuffer* buffer = m_buffers[0];
     if (buffer->in_use()) { /* TX core is filling data in the buffer */
@@ -633,8 +649,9 @@ CaptureEndpoint::flush_buffer(bool all) {
         return 0;
     }
 
-    /* to prevent being used from allocate_block() */
-    buffer->reserve_block(buffer->available_size());
+    // Block new reservations while writing, but keep in_use() false for
+    // retries if a nonblocking send returns EAGAIN.
+    buffer->seal();
 
     ulock.unlock();
 
@@ -642,10 +659,10 @@ CaptureEndpoint::flush_buffer(bool all) {
     int rc = m_writer->write(buffer->get_base(), buffer->get_size());
     if (rc == buffer->get_size()) {
         block_count = buffer->get_count();
-        delete buffer;
-
         ulock.lock();
         m_buffers.erase(m_buffers.begin());
+        ulock.unlock();
+        delete buffer;
     }
 
     return block_count;
@@ -672,8 +689,10 @@ TrexCapture::TrexCapture(capture_id_t id,
                          uint64_t limit,
                          const CaptureFilter &filter,
                          TrexPktBuffer::mode_e mode,
-                         CaptureEndpoint *endpoint) {
+                         CaptureEndpoint *endpoint,
+                         uint16_t snaplen) {
     m_id         = id;
+    m_snaplen    = snaplen;
     m_pkt_buffer = endpoint ? nullptr: new TrexPktBuffer(limit, mode);
     m_filter     = filter;
     m_state      = STATE_ACTIVE;
@@ -717,7 +736,7 @@ TrexCapture::handle_pkt(const rte_mbuf_t *m, int port, TrexPkt::origin_e origin)
     if (has_endpoint()) {
         m_endpoint->write_packet(m, port, origin, m_pkt_index);
     } else {
-        m_pkt_buffer->push(m, port, origin, m_pkt_index);
+        m_pkt_buffer->push(m, port, origin, m_pkt_index, m_snaplen);
     }
 }
 
@@ -749,6 +768,7 @@ TrexCapture::to_json() const {
         m_endpoint->to_json_status(output);
     } else {
         m_pkt_buffer->to_json_status(output);
+        output["snaplen"] = m_snaplen;
     }
     
     return output;
@@ -809,25 +829,20 @@ TrexCapture::fetch(uint32_t pkt_limit, uint32_t &pending) {
 void
 TrexCaptureMngr::update_global_filter() {
     
-    /* if no captures - clear global filter */
-    if (m_captures.size() == 0) {
-        m_global_filter = CaptureFilter();
-        return;
-    }
-    
-    /* copy the first one */
-    CaptureFilter new_filter = CaptureFilter();
-
-    /* add the rest */
-    for (int i = 0; i < m_captures.size(); i++) {
-        if (m_captures[i]->is_active()) {
-            new_filter += m_captures[i]->get_filter();
+    CaptureFilter new_filter;
+    for (auto *capture : m_captures) {
+        if (capture->is_active()) {
+            new_filter += capture->get_filter();
         }
     }
   
     /* copy and compile */
     m_global_filter = new_filter;
-    m_global_filter.compile();
+    if (new_filter.get_rx_active_map()) {
+        m_global_filter.compile();
+    }
+    m_rx_ports.store(new_filter.get_rx_active_map(), std::memory_order_relaxed);
+    m_tx_ports.store(new_filter.get_tx_active_map(), std::memory_order_relaxed);
 }
 
 
@@ -891,7 +906,7 @@ TrexCaptureMngr::start(const CaptureFilter &filter,
 
     /* create a new capture*/
     int new_id = m_id_counter++;
-    TrexCapture *new_capture = new TrexCapture(new_id, limit, filter, mode, new_endpoint);
+    TrexCapture *new_capture = new TrexCapture(new_id, limit, filter, mode, new_endpoint, snaplen);
     /**
      * add the new capture in a safe mode 
      * (TX might be active) 
@@ -987,12 +1002,28 @@ TrexCaptureMngr::remove(capture_id_t capture_id, TrexCaptureRCRemove &rc) {
 
 void
 TrexCaptureMngr::reset() {
-    TrexCaptureRCRemove dummy;
-    
-    while (m_captures.size() > 0) {
-        remove(m_captures[0]->get_id(), dummy);
-        assert(!!dummy);
+    std::vector<TrexCapture *> captures;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        captures.swap(m_captures);
+        update_global_filter();
     }
+
+    for (auto *capture : captures) {
+        capture->stop();
+        // Flush even a partially filled last block. A stalled socket must
+        // not keep shutdown spinning after a nonblocking send fails.
+        while (capture->has_active_endpoint()) {
+            if (!capture->flush_endpoint()) {
+                break;
+            }
+        }
+        delete capture;
+    }
+    for (auto &job : endpoint_cleanup) {
+        job.wait();
+    }
+    endpoint_cleanup.clear();
 }
 
 /* define this macro to stress test the critical section */

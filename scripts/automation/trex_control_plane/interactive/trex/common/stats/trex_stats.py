@@ -4,7 +4,7 @@ import time
 import copy
 from collections import deque, OrderedDict
 
-from ..trex_types import RpcCmdData, RC, RC_OK, listify
+from ..trex_types import RpcCmdData, RC, RC_ERR, RC_OK, listify
 
 from ...utils.common import calc_bps_L1, round_float
 from ...utils.text_tables import Tableable
@@ -120,6 +120,7 @@ class AbstractStats(Tableable):
             return rc
 
         self._update_common(rc.data())
+        return RC_OK()
 
 
     def get(self, field, format=False, suffix="", opts = None):
@@ -299,10 +300,17 @@ class StatsBatch(object):
 
         # transmit the RPC batch
         rc_batch = rpc.transmit_batch(batch)
+        if not rc_batch:
+            return rc_batch
+
+        # Do not mix fresh counters or reset baselines with stale ones.
+        replies = list(rc_batch)
+        if len(replies) != len(batch):
+            return RC_ERR('Expected %d statistics replies, received %d' % (len(batch), len(replies)))
 
         # send to coroutines
         grc = RC()
-        for co, rc in zip(co_list, rc_batch):
+        for co, rc in zip(co_list, replies):
             try:
                 grc.add(co.send(rc))
                 next(co)

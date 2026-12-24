@@ -22,7 +22,9 @@
 #include "bp_sim.h"
 #include "trex_stack_base.h"
 #include "trex_stack_legacy.h"
+#ifndef __APPLE__
 #include "trex_stack_linux_based.h"
+#endif
 
 #include <iostream>
 #include <functional>
@@ -462,8 +464,8 @@ void CStackBase::run_pending_tasks_internal_rpc(uint64_t ticket_id){
         return;
     }
     m_total_cmds = requests.size();
-    rte_atomic32_init(&m_exec_cmds);
-    rte_atomic32_init(&m_exec_cmds_err);
+    m_exec_cmds.store(0);
+    m_exec_cmds_err.store(0);
     rte_rmb();
 
     m_rpc_tunnel.run_batch(requests,m_results[ticket_id].m_results);
@@ -532,15 +534,15 @@ bool CStackBase::has_pending_tasks() {
 void CStackBase::get_rpc_cmds(TrexStackResultsRC & rc){
     rte_rmb();
     rc.m_total_cmds = m_total_cmds;
-    rc.m_total_exec_cmds = rte_atomic32_read(&m_exec_cmds);
-    rc.m_total_errs_cmds = rte_atomic32_read(&m_exec_cmds_err);
+    rc.m_total_exec_cmds = m_exec_cmds.load();
+    rc.m_total_errs_cmds = m_exec_cmds_err.load();
 }
 
 
 void CStackBase::update_rcp_cmds_count(uint32_t total_exec_commands,
                                        uint32_t err_commands){
-    rte_atomic32_set(&m_exec_cmds,total_exec_commands);
-    rte_atomic32_set(&m_exec_cmds_err,err_commands);
+    m_exec_cmds.store(total_exec_commands);
+    m_exec_cmds_err.store(err_commands);
     rte_rmb();
 }
 
@@ -596,9 +598,11 @@ void CStackBase::run_pending_tasks_async(uint64_t ticket_id,bool rpc) {
         run_pending_tasks_internal(ticket_id);
     } else {
         debug("Running in BG");
+#if !defined(__APPLE__) || !defined(TREX_SIM)
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(CGlobalInfo::m_socket.get_master_phy_id(), &cpuset);
+#endif
         thread thrd;
         if (rpc){
             thrd = thread(&CStackBase::run_pending_tasks_internal_rpc, this, ticket_id);
@@ -606,9 +610,13 @@ void CStackBase::run_pending_tasks_async(uint64_t ticket_id,bool rpc) {
             thrd = thread(&CStackBase::run_pending_tasks_internal, this, ticket_id);
         }
         m_thread_handle = thrd.native_handle();
+#if !defined(__APPLE__) || !defined(TREX_SIM)
         // run with same affinity as master
         pthread_setaffinity_np(m_thread_handle, sizeof(cpu_set_t), &cpuset);
+#endif
+#ifndef __APPLE__
         pthread_setname_np(m_thread_handle, "Trex RX async task");
+#endif
         thrd.detach();
     }
 }
@@ -938,6 +946,9 @@ CStackBase* CStackFactory::create(std::string &type_name, RXFeatureAPI *api, CRX
     if ( type_name == "legacy" ) {
         return new CStackLegacy(api, ignore_stats);
     }
+#ifdef __APPLE__
+    throw TrexException("macOS supports only the legacy stack");
+#else
     if ( type_name == "linux_based" ) {
         return new CStackLinuxBased(api, ignore_stats);
     }
@@ -945,4 +956,5 @@ CStackBase* CStackFactory::create(std::string &type_name, RXFeatureAPI *api, CRX
     err = "ERROR: Unknown stack type \"" + type_name + "\"\n";
     err += "Valid types are: legacy, linux_based";
     throw TrexException(err);
+#endif
 }

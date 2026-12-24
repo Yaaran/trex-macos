@@ -30,7 +30,7 @@ The information is attached either in special IP option, or in ACK number of fir
 and in IP_ID of first flow packet if it is UDP.
 */
 
-#include <stdint.h>
+#include <inttypes.h>
 #include <common/basic_utils.h>
 #include "nat_check.h"
 #include "bp_sim.h"
@@ -89,6 +89,10 @@ bool CNatRxManager::Create(){
 
 void CNatRxManager::Delete(){
     if (m_per_thread) {
+        for (int i = 0; i < m_max_threads; ++i) {
+            if (auto *msg = m_per_thread[i].m_cur_nat_msg)
+                CGlobalInfo::free_node(reinterpret_cast<CGenNode *>(msg));
+        }
         delete [] m_per_thread;
         m_per_thread=0;
     }
@@ -196,7 +200,7 @@ void CNatRxManager::handle_packet_ipv4(CNatOption *option, IPHeader *ipv4, bool 
                 if (CGlobalInfo::is_learn_mode(CParserOption::LEARN_MODE_TCP_ACK)) {
                     uint32_t dst_ip = ipv4->getDestIp();
                     uint16_t dst_port = tcp->getDestPort();
-                    uint64_t map_key = (dst_ip << 16) + dst_port;
+                    uint64_t map_key = (uint64_t(dst_ip) << 16) | dst_port;
                     double time_stamp = now_sec();
                     m_ft.insert(map_key, tcp_ack, time_stamp);
                     m_ft.clear_old(time_stamp - 10);
@@ -209,7 +213,7 @@ void CNatRxManager::handle_packet_ipv4(CNatOption *option, IPHeader *ipv4, bool 
         } else {
             uint32_t val;
             // server->client packet. IP/port reversed in regard to first SYN packet
-            uint64_t map_key = (ext_ip << 16) + ext_port;
+            uint64_t map_key = (uint64_t(ext_ip) << 16) | ext_port;
             if (m_ft.erase(map_key, val)) {
                 get_info_from_tcp_ack(val, fid, thread_id);
                 thread_info = get_thread_info(thread_id);
@@ -278,7 +282,8 @@ void CNatRxManager::Dump(FILE *fd){
 }
 
 void CNatRxManager::DumpShort(FILE *fd){
-    fprintf(fd,"nat check msgs: %lu,  errors: %lu  \n",m_stats.m_total_msg,m_stats.get_errs() );
+    fprintf(fd, "nat check msgs: %" PRIu64 ",  errors: %" PRIu64 "  \n",
+            m_stats.m_total_msg, m_stats.get_errs());
 }
 
 void CNatOption::dump(FILE *fd) {

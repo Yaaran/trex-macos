@@ -8,10 +8,11 @@
 #include <limits.h>                         // INT_MAX,UINT_MAX
 #include <math.h>                           // pow@cc_cubic.c
 
-#include <linux/errno.h>                    // EMSGSIZE
+#include <errno.h>                          // EMSGSIZE
 #include <sys/types.h>                      // u_int,u_long,...
 
-#include <malloc.h>                         // malloc(),free()
+#include <stdlib.h>                         // malloc(),free()
+#include <stdio.h>
 #include <assert.h>                         // assert()
 
 
@@ -54,7 +55,9 @@ static __inline u_long ulmax(u_long a, u_long b) { return (a > b ? a : b); }
 
 
 #include <netinet/ip.h>
+#ifndef IPTOS_ECN_NOTECT
 #define IPTOS_ECN_NOTECT    IPTOS_ECN_NOT_ECT
+#endif
 #include <netinet/ip6.h>
 
 

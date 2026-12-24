@@ -662,6 +662,8 @@ bool CFlowTable::ignore_packet(CTcpPerThreadCtx * ctx,
 bool CFlowTable::rx_handle_stateless_packet(CTcpPerThreadCtx * ctx,
                                             struct rte_mbuf * mbuf,
                                             tvpid_t port_id){
+    if (!get_is_interactive())
+        return false; // Batch workers do not inherit TrexStatelessDpCore.
     TrexStatelessDpCore* dp_core = (TrexStatelessDpCore*)ctx->m_thread->get_dp_core();
     if (!dp_core->is_feature_set(TrexStatelessDpCore::LATENCY))
         return false;
@@ -671,6 +673,19 @@ bool CFlowTable::rx_handle_stateless_packet(CTcpPerThreadCtx * ctx,
     fs_latency->handle_pkt(mbuf, port_id);
 
     return true;
+}
+
+static inline void learn_astf_vlans(tunnel_cfg_data_t &tunnel, uint8_t *pkt,
+                                    const CSimplePacketParser &parser) {
+    if (!parser.m_vlan_offset)
+        return;
+    auto *tag = pkt + 12 + parser.m_mpls_offset;
+    tunnel.m_outer_tpid = (uint16_t(tag[0]) << 8) | tag[1];
+    if (parser.m_vlan_offset == 8) {
+        tunnel.m_outer_vlan = (uint16_t(tag[2]) << 8) | tag[3];
+        tag += 4;
+    }
+    tunnel.m_vlan = (uint16_t(tag[2]) << 8) | tag[3];
 }
 
 bool CFlowTable::rx_handle_packet_udp_no_flow(CTcpPerThreadCtx * ctx,
@@ -709,12 +724,8 @@ bool CFlowTable::rx_handle_packet_udp_no_flow(CTcpPerThreadCtx * ctx,
 
     uint8_t *pkt = rte_pktmbuf_mtod(mbuf, uint8_t*);
 
-    /* TBD Parser need to be fixed */
     tunnel_cfg_data_t tunnel_data;
-    if (parser.m_vlan_offset) {
-        VLANHeader * lpVlan=(VLANHeader *)(pkt+14+parser.m_mpls_offset);
-        tunnel_data.m_vlan = lpVlan->getVlanTag();
-    }
+    learn_astf_vlans(tunnel_data, pkt, parser);
 
     if (parser.m_mpls_offset !=0) {
         MPLSHeader *lpMpls = (MPLSHeader *)(pkt + 14);
@@ -837,12 +848,8 @@ bool CFlowTable::rx_handle_packet_tcp_no_flow(CTcpPerThreadCtx * ctx,
 
     uint8_t *pkt = rte_pktmbuf_mtod(mbuf, uint8_t*);
 
-    /* TBD Parser need to be fixed */
     tunnel_cfg_data_t tunnel_data;
-    if (parser.m_vlan_offset) {
-        VLANHeader * lpVlan=(VLANHeader *)(pkt+14+parser.m_mpls_offset);
-        tunnel_data.m_vlan = lpVlan->getVlanTag();
-    }
+    learn_astf_vlans(tunnel_data, pkt, parser);
 
     if (parser.m_mpls_offset !=0) {
         MPLSHeader *lpMpls = (MPLSHeader *)(pkt + 14);
@@ -1270,6 +1277,21 @@ HOT_FUNC bool CFlowTable::rx_handle_packet(CTcpPerThreadCtx * ctx,
                 action,
                 port_id);
 
+    flow_hash_ent_t *lpflow = nullptr;
+    uint32_t hash = 0;
+    if (action == tPROCESS && !is_idle) {
+        hash = tuple.get_hash();
+        lpflow = m_ft.find(tuple.get_flow_key(), hash);
+#ifdef __APPLE__
+        // Even with a verified RETA, a tunnel or a nonzero IPv6 prefix
+        // can change the NIC hash. Redirect before capture so the owner
+        // captures a packet only once, and before marking it core-local.
+        if (unlikely(!lpflow) && m_client_side && CGlobalInfo::m_options.m_astf_hw_reta_mask[port_id] &&
+            ctx->get_thread()->redirect_astf_client(mbuf, tuple.get_sport(), port_id))
+            return false;
+#endif
+    }
+
     if ( action != tREDIRECT_RX_CORE ) {
         TrexCaptureMngr::getInstance().handle_pkt_rx_dp(mbuf, port_id);
     }
@@ -1289,16 +1311,11 @@ HOT_FUNC bool CFlowTable::rx_handle_packet(CTcpPerThreadCtx * ctx,
     rte_mbuf_set_as_core_local(mbuf);
 
 
-    flow_key_t key=tuple.get_flow_key();
-    uint32_t  hash=tuple.get_hash();
    #ifdef FLOW_TABLE_DEBUG
     tuple.dump(stdout);
     printf ("-- \n");
    #endif
 
-
-    flow_hash_ent_t * lpflow;
-    lpflow = m_ft.find(key,hash);
 
     if (lpflow) {
         if ( tuple.get_proto() == IPHeader::Protocol::UDP ){

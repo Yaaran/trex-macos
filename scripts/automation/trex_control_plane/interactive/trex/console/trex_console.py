@@ -20,7 +20,6 @@ from __future__ import print_function
 
 import collections
 import subprocess
-import inspect
 import cmd
 import json
 import argparse
@@ -34,6 +33,7 @@ from functools import wraps, partial
 import threading
 import atexit
 import tempfile
+import traceback
 
 
 try:
@@ -71,6 +71,18 @@ def write_history_file(hist_file):
     with open(hist_file, 'w') as f:
         for i in range(hist_start, hist_end):
             f.write('%s\n' % readline.get_history_item(i + 1))
+
+def read_history_file(hist_file):
+    # TRex writes plain lines, while libedit's native reader expects a
+    # _HiStOrY_V2_ header and rejects even an empty TRex history.
+    if 'libedit' in (readline.__doc__ or ''):
+        with open(hist_file, errors='replace') as f:
+            for line in f:
+                command = line.rstrip('\r\n')
+                if command:
+                    readline.add_history(command)
+    else:
+        readline.read_history_file(hist_file)
 
 # console custom logger
 class ConsoleLogger(Logger):
@@ -113,8 +125,12 @@ class TRexGeneralCmd(cmd.Cmd):
 
         # configure history behaviour
         self._history_file_dir = "/tmp/trex/console/"
+        if sys.platform == 'darwin':
+            self._history_file_dir = os.path.expanduser('~/Library/Application Support/TRex/console/')
         self._history_file = self.get_history_file_full_path(client_mode)
         readline.set_history_length(100)
+        if sys.platform == 'darwin' and not sys.stdin.isatty():
+            return
         # load history, if any
         self.load_console_history()
         atexit.register(self.save_console_history)
@@ -127,11 +143,15 @@ class TRexGeneralCmd(cmd.Cmd):
 
     def load_console_history(self):
         if os.path.exists(self._history_file):
-            readline.read_history_file(self._history_file)
+            read_history_file(self._history_file)
         return
 
     def save_console_history(self):
-        if not os.path.exists(self._history_file_dir):
+        if sys.platform == 'darwin':
+            if not sys.stdin.isatty():
+                return
+            os.makedirs(self._history_file_dir, mode=0o700, exist_ok=True)
+        elif not os.path.exists(self._history_file_dir):
             # make the directory available for every user
             try:
                 original_umask = os.umask(0)
@@ -183,7 +203,7 @@ class TRexGeneralCmd(cmd.Cmd):
 class TRexConsole(TRexGeneralCmd):
     """Trex Console"""
 
-    def __init__(self, client, verbose = False, dummy_client = False):
+    def __init__(self, client, verbose = False, dummy_client = False, readonly = False):
 
         # cmd lock is used to make sure background job
         # of the console is not done while the user excutes commands
@@ -192,10 +212,12 @@ class TRexConsole(TRexGeneralCmd):
         self.client = client
         self.verbose = verbose
         self.dummy_client = dummy_client
+        self.readonly = readonly
 
         TRexGeneralCmd.__init__(self, client.get_mode())
 
         self.plugins_mngr = PluginsManager(self)
+        self.batch_commands = {'plugins': self.plugins_mngr.do_plugins}
 
         self.intro  = "\n-=TRex Console v{ver}=-\n".format(ver=__version__)
         self.intro += "\nType 'help' or '?' for supported actions\n"
@@ -204,7 +226,9 @@ class TRexConsole(TRexGeneralCmd):
 
         self.tui = trex_tui.TrexTUI(self)
         self.cap_mngr = CaptureManager(client, self.cmd_lock)
-        self.load_client_console_functions()
+        if not dummy_client:
+            self.batch_commands['capture'] = self.cap_mngr.parse_line
+        self._register_commands(client.get_console_methods())
         self.postcmd(False, "")
 
 
@@ -236,40 +260,29 @@ class TRexConsole(TRexGeneralCmd):
             self._pop_history(filename)
 
 
-    def load_client_console_functions (self):
-        for cmd_name, cmd_func in self.client.get_console_methods().items():
+    def get_names(self):
+        # cmd.Cmd normally looks on the class. Bound client and plugin
+        # methods belong to this console only, including help/completion.
+        return dir(self)
 
-            # register the function and its help
-            if cmd_func.preserve_history:
-                f = partial(self.history_preserver, cmd_func)
-                f.__doc__ = cmd_func.__doc__
-                f.name    = cmd_func.name
-                f.group   = cmd_func.group
-                setattr(self.__class__, 'do_' + cmd_name, f)
-            else:
-                setattr(self.__class__, 'do_' + cmd_name, cmd_func)
-            setattr(self.__class__, 'help_' + cmd_name, lambda _, func = cmd_func: func('-h'))
+    def _register_commands(self, methods, prefix=''):
+        for name, func in methods.items():
+            name = prefix + name
+            self.batch_commands[name] = func
+            setattr(self, 'help_' + name, partial(func, '-h'))
+            if func.preserve_history:
+                func = wraps(func)(partial(self.history_preserver, func))
+            setattr(self, 'do_' + name, func)
 
     def load_client_plugin_functions (self, client, func_prefix):
-        for cmd_name, cmd_func in client.get_plugin_methods().items():
-            cmd_name = func_prefix + cmd_name
-            # register the function and its help
-            if cmd_func.preserve_history:
-                f = partial(self.history_preserver, cmd_func)
-                f.__doc__ = cmd_func.__doc__
-                f.name    = cmd_func.name
-                f.group   = cmd_func.group
-                setattr(self.__class__, 'do_' + cmd_name, f)
-            else:
-                setattr(self.__class__, 'do_' + cmd_name, cmd_func)
-            setattr(self.__class__, 'help_' + cmd_name, lambda _, func = cmd_func: func('-h'))
+        self._register_commands(client.get_plugin_methods(), func_prefix)
     
     def unload_client_plugin_functions (self, func_prefix):
-        do_func_pre, help_func_pre = 'do_%s' % func_prefix, 'help_%s' % func_prefix
-        
-        for cmd_name, cmd_func in inspect.getmembers(self.__class__, predicate=inspect.ismethod):
-            if cmd_name.startswith(do_func_pre) or cmd_name.startswith(help_func_pre):
-                delattr(self.__class__, cmd_name)
+        for cmd_name in list(self.batch_commands):
+            if cmd_name.startswith(func_prefix):
+                del self.batch_commands[cmd_name]
+                delattr(self, 'do_' + cmd_name)
+                delattr(self, 'help_' + cmd_name)
 
     def generate_prompt (self, prefix = 'trex'):
         if self.dummy_client:
@@ -425,7 +438,7 @@ class TRexConsole(TRexGeneralCmd):
     # restore history from a temp file
     def _pop_history(self, tmp_file):
         readline.clear_history()
-        readline.read_history_file(tmp_file.name)
+        read_history_file(tmp_file.name)
         tmp_file.close()
 
     def do_debug(self, line):
@@ -582,9 +595,15 @@ class TRexConsole(TRexGeneralCmd):
             return
 
         if opts.xterm:
-            if not os.path.exists('/usr/bin/xterm'):
-                print(format_text("XTERM does not exists on this machine", 'bold'))
+            if sys.platform == 'darwin':
+                info = self.client.get_connection_info()
+                cmd = [sys.executable, '-m', 'trex.console.trex_console', '--xtui', '-q',
+                       '-s', info['server'], '-p', str(info['sync_port']), '--async_port', str(info['async_port'])]
+                self.terminal = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
                 return
+            if not os.path.exists('/usr/bin/xterm'):
+                print(format_text("Cannot find /usr/bin/xterm. Use --tui in this terminal.", 'bold'))
+                return False
 
             info = self.client.get_connection_info()
 
@@ -597,16 +616,20 @@ class TRexConsole(TRexGeneralCmd):
             return
 
         
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print(format_text("TUI requires an interactive terminal.", 'bold'))
+            return False
         try:
             with self.client.logger.supress(verbose = 'none'):
                 self.tui.show(self.client, self.save_console_history, locked = opts.locked)
 
         except self.tui.ScreenSizeException as e:
             print(format_text(str(e) + "\n", 'bold'))
+            return False
 
 
     def help_tui (self):
-        do_tui("-h")
+        self.do_tui("-h")
 
 
     # quit function
@@ -700,12 +723,12 @@ class TRexConsole(TRexGeneralCmd):
                         continue
     
         finally:
-            # capture manager is not presistent - kill it before going out
             self.plugins_mngr._unload_plugin()
-            self.cap_mngr.stop()
+            monitor_error = self.cap_mngr.stop()
 
         if self.terminal:
             self.terminal.kill()
+        return not monitor_error
 
     # aliases
     do_exit = do_EOF = do_q = do_quit
@@ -713,18 +736,20 @@ class TRexConsole(TRexGeneralCmd):
 
 
 # run a script of commands
-def run_script_file(filename, client):
+def run_script_file(filename, client, console=None):
 
     client.logger.info(format_text("\nRunning script file '{0}'...".format(filename), 'bold'))
 
-    with open(filename) as f:
-        script_lines = f.readlines()
+    try:
+        with open(filename) as f:
+            script_lines = f.readlines()
+    except (OSError, UnicodeError) as e:
+        client.logger.error("Cannot read %s: %s" % (filename, e))
+        return False
 
-    # register all the commands
-    cmd_table = {}
-
-    for cmd_name, cmd_func in client.get_console_methods().items():
-        cmd_table[cmd_name] = cmd_func
+    # Plugin load/unload can change the command table between lines.
+    cmd_table = console.batch_commands if console is not None else client.get_console_methods()
+    cmd_lock = console.cmd_lock if console is not None else Lock()
 
     for index, line in enumerate(script_lines, start = 1):
         line = line.strip()
@@ -733,7 +758,7 @@ def run_script_file(filename, client):
         if line.startswith("#"):
             continue
 
-        sp = line.split(' ', 1)
+        sp = line.split(None, 1)
         cmd = sp[0]
         if len(sp) == 2:
             args = sp[1]
@@ -742,12 +767,23 @@ def run_script_file(filename, client):
 
         client.logger.info(format_text("Executing line {0} : '{1}'\n".format(index, line)))
 
-        if cmd not in cmd_table:
-            client.logger.error(format_text("Unknown command '%s', available commands are:\n%s" % (cmd, '\n'.join(sorted(cmd_table.keys()))), 'bold'))
+        handler = cmd_table.get(cmd)
+        if handler is None:
+            available = '\n'.join(sorted(cmd_table))
+            client.logger.error(format_text("%s:%d: Unknown command '%s', available commands are:\n%s" %
+                                            (filename, index, cmd, available), 'bold'))
             return False
 
-        rc = cmd_table[cmd](args)
+        try:
+            # Serialize with live capture fetches, as at the interactive prompt.
+            with cmd_lock:
+                rc = handler(args)
+        except Exception as e:
+            client.logger.debug(traceback.format_exc())
+            client.logger.error(format_text("%s:%d: '%s' failed: %s" % (filename, index, cmd, e), 'bold'))
+            return False
         if isinstance(rc, RC) and not rc:
+            client.logger.error(format_text("%s:%d: '%s' failed" % (filename, index, cmd), 'bold'))
             return False
 
     client.logger.info(format_text("\n[Done]", 'bold'))
@@ -791,7 +827,7 @@ def setParserOptions():
     parser.add_argument( "--timeout", 
                         dest="timeout",
                         help="timeout for ZMQ connection, the default is 3 sec, higher value will make it more resilient to Firewalls",
-                        default = False,type = int)
+                        default = None, type = int)
 
 
     group = parser.add_mutually_exclusive_group()
@@ -833,7 +869,7 @@ def setParserOptions():
     parser.add_argument("--batch", dest="batch",
                         nargs = 1,
                         type = is_valid_file,
-                        help = "Run the console in a batch mode with file",
+                        help = "Run client, capture and plugin commands from a file, stopping on error. On success, continue reading stdin.",
                         default = None)
 
     parser.add_argument("-t", "--tui", dest="tui",
@@ -841,11 +877,11 @@ def setParserOptions():
                         default = False)
 
     parser.add_argument("-x", "--xtui", dest="xtui",
-                        action="store_true", help="Starts with XTERM TUI mode",
+                        action="store_true", help="Open the dashboard in a separate window (Tk on macOS)",
                         default = False)
 
     parser.add_argument("--top", dest="top",
-                        action="store_true", help="Set the window as always on top",
+                        action="store_true", help="Keep the dashboard window on top (implies --xtui on macOS)",
                         default = False)
 
     parser.add_argument("-q", "--quiet", dest="quiet",
@@ -867,7 +903,7 @@ def show_intro (logger, c):
     port_types = {}
     for port in x['ports']:
         if 'supp_speeds' in port and port['supp_speeds']:
-            speed = max(port['supp_speeds']) // 1000
+            speed = max(port['supp_speeds']) / 1000.0
         else:
             speed = c.ports[port['index']].get_speed_gbps()
         key = (speed, port.get('description', port['driver']))
@@ -896,44 +932,63 @@ def probe_server_mode (options):
                         server = options.server,
                         sync_port = options.port,
                         async_port = options.pub,
+                        sync_timeout = options.timeout,
                         logger = ConsoleLogger(),
                         verbose_level = 'error')
 
     return client.probe_server()['mode']
 
 def run_console(client, logger, options):
-    # console
+    console = None
     try:
         show_intro(logger, client)
 
-        # a script mode
-        if options.batch:
-            cont = run_script_file(options.batch[0], client)
-            if not cont:
-                return
-
-        console = TRexConsole(client = client, verbose = options.verbose, dummy_client = options.emu_only_server is not None)
+        console = TRexConsole(client=client, verbose=options.verbose,
+                              dummy_client=options.emu_only_server is not None,
+                              readonly=options.readonly or options.tui)
         console.server = options.server # set server in console so plugins can use it
 
         # run emu if needed
         console.emu_server = options.emu_server
         console.emu_server_port = options.emu_server_port
-        if options.emu:
-            console.do_plugins('load emu')
+        if options.emu and not console.plugins_mngr.do_plugins('load emu'):
+            return 1
 
+        if options.batch and not run_script_file(options.batch[0], client, console):
+            return 1
+
+        console.postcmd(False, "")
         logger.prompt_redraw = console.prompt_redraw
 
         # TUI
         if options.tui:
-            console.do_tui("-x" if options.xtui else "-l")
+            if options.xtui and sys.platform == 'darwin':
+                if console.dummy_client:
+                    logger.error('The dashboard requires a TRex engine')
+                    return 1
+                try:
+                    console.tui.show_window(top=options.top)
+                except TRexError as exc:
+                    logger.error(exc.brief())
+                    return 1
+                return 0
+            if console.do_tui("-x" if options.xtui else "-l") is False:
+                return 1
 
-        else:
-            console.start()
+        elif not console.start():
+            return 1
             
     except KeyboardInterrupt as e:
         print("\n\n*** Caught Ctrl + C... Exiting...\n\n")
+        if options.batch:
+            return 130
 
     finally:
+        # Batch failures and --tui can bypass TRexConsole.start() entirely.
+        if console is not None:
+            console.cap_mngr.stop()
+            if console.plugins_mngr.loaded_plugins:
+                console.plugins_mngr._unload_plugin()
         with client.logger.supress():
             client.disconnect(stop_traffic = False)
 
@@ -941,6 +996,12 @@ def run_console(client, logger, options):
 def main():
     parser = setParserOptions()
     options = parser.parse_args()
+    if options.timeout is not None and not 0 < options.timeout * 1000 < 2**31:
+        parser.error("--timeout must be positive and fit in a signed 32-bit millisecond timeout")
+    for name, port in (('--port', options.port), ('--async_port', options.pub),
+                       ('--emu-server-port', options.emu_server_port)):
+        if not 1 <= port <= 65535:
+            parser.error("%s must be between 1 and 65535" % name)
 
     if options.emu_only_server:
         options.emu = True
@@ -949,11 +1010,13 @@ def main():
     if options.emu_server is None:
         options.emu_server = options.server
 
+    if options.top and sys.platform == 'darwin':
+        options.xtui = True
     if options.xtui:
         options.tui = True
 
     # always on top
-    if options.top:
+    if options.top and sys.platform != 'darwin':
         set_window_always_on_top('trex_tui')
 
 
@@ -983,7 +1046,7 @@ def main():
         mode = probe_server_mode(options)
     except TRexError as e:
         logger.error("Log:\n" + format_text(e.brief() + "\n", 'bold'))
-        return
+        return 1
 
     acquire_options = {'force': options.force}
     if mode == 'STL':
@@ -999,7 +1062,7 @@ def main():
     elif mode == 'ASTF':
         if options.acquire:
             logger.critical('Acquire option is not available in ASTF. Must acquire all ports.')
-            return
+            return 1
 
         client = ASTFClient(username = options.user,
                             server = options.server,
@@ -1017,14 +1080,14 @@ def main():
                              verbose_level = verbose_level)
     else:
         logger.critical("Unknown server mode: '{0}'".format(mode))
-        return
+        return 1
 
 
     try:
         client.connect()
     except TRexError as e:
         logger.error("Log:\n" + format_text(e.brief() + "\n", 'bold'))
-        return
+        return 1
 
     # TUI or no acquire will give us READ ONLY mode
     if not options.tui and not options.readonly:
@@ -1034,14 +1097,16 @@ def main():
         except TRexError as e:
             logger.error("Log:\n" + format_text(e.brief() + "\n", 'bold'))
             logger.error("\n*** Failed to acquire all required ports ***\n")
-            return
+            with client.logger.supress():
+                client.disconnect(stop_traffic=False, release_ports=False)
+            return 1
 
     if options.readonly:
         logger.info(format_text("\nRead only mode - only few commands will be available", 'bold'))
 
-    run_console(client, logger, options)
+    return run_console(client, logger, options)
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
 

@@ -86,11 +86,11 @@ HOT_FUNC void CUdpFlow::update_checksum_and_lenght(CFlowTemplate *ftp,
             if (!ftp->is_tunnel_aware()){
                 INC_UDP_STAT(m_pctx, m_tg_id, udps_notunnel);
             }
-            m->dynfield_ptr = ftp->m_tunnel_ctx;
+            trex_mbuf_tunnel(m) = ftp->m_tunnel_ctx;
         }
         //add the server tunnel ctx, works in gtpu-loopback mode
         else {
-            m->dynfield_ptr = ftp->m_tunnel_ctx;
+            trex_mbuf_tunnel(m) = ftp->m_tunnel_ctx;
         }
     }
     m->l2_len = ftp->m_offset_ip;

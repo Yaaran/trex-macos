@@ -94,6 +94,7 @@ std::string Backtrace(int skip = 1)
     if (nFrames == nMaxFrames)
         trace_buf << "[truncated]\n";
 
+#ifndef __APPLE__
     /* add the addr2line info */
     std::stringstream addr2line;
 
@@ -109,6 +110,7 @@ std::string Backtrace(int skip = 1)
         trace_buf << "\n" << e.what();
     }
 
+#endif
     return trace_buf.str();
 }
 
@@ -278,7 +280,11 @@ void TrexWatchDog::stop() {
  */
 void TrexWatchDog::_main() noexcept {
 
+#ifdef __APPLE__
+    pthread_setname_np("Trex Watchdog");
+#else
     pthread_setname_np(pthread_self(), "Trex Watchdog");
+#endif
 
     assert(m_enable == true);
 

@@ -24,16 +24,11 @@ class PyBird(object):
     ignored_field_numbers = [OK, WELCOME, STATUS_REPORT,
                              ROUTE_DETAIL, TABLE_HEADING, PARSE_ERROR]
 
-    MAX_DATA_RECV = 1024
-
     def __init__(self, socket_file=CTL_PATH, hostname=None, user=None, password=None, config_file=CONF_PATH, bird_cmd=None):
         """Basic pybird setup."""
         if not os.path.exists(config_file):
            raise Exception('Config file not found: %s' % config_file)
-        if not os.path.exists(BIRD_TMP_PATH):
-            os.makedirs(BIRD_TMP_PATH)
         self.socket_file    = socket_file
-        self.socket         = None
         self.hostname       = hostname
         self.user           = user
         self.password       = password
@@ -52,16 +47,12 @@ class PyBird(object):
         self.log = logging.getLogger(__name__)
 
     def connect(self):
-        if not os.path.exists(self.socket_file):
-           raise Exception('Socket file not found: %s' % self.socket_file)
-        if self.socket is None:
-            self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.socket.connect(self.socket_file)
+        # Each command has its own connection. Don't leave an unused
+        # control socket open while clients are connected to the RPC server.
+        self._send_query('show status')
 
     def disconnect(self):
-        if self.socket is not None:
-            self.socket.close()
-            self.socket = None
+        """The per-command control socket has already been closed."""
 
     def get_config(self):
         """ Return the current BIRD configuration as in bird.conf"""
@@ -88,8 +79,19 @@ class PyBird(object):
         data = '\n'.join([l.strip() for l in lines])  # cleanup data spaces
         return self._remove_replay_codes(data)
 
+    def get_routes_info(self):
+        """Show all tables as BIRD displays them, including IPv6 routes."""
+        lines = self._send_query('show route').splitlines()
+        if lines[-1].startswith('9001 No valid tables'):
+            return ''
+        if not lines[-1].startswith('0000'):
+            raise ValueError(lines[-1])
+        return self._remove_replay_codes('\n'.join(lines[1:-1]))
+
     def set_config(self, data):
         self.log.debug("PyBird: setting new config")
+        if not os.path.exists(BIRD_TMP_PATH):
+            os.makedirs(BIRD_TMP_PATH)
         temp_conf_path = '%s/temp_bird_config.conf' % BIRD_TMP_PATH
         if type(data) != str:
             data = data.decode("utf-8")
@@ -128,42 +130,22 @@ class PyBird(object):
         return '\n'.join(result)   
 
     def _parse_status(self, data):
-        line_iterator = iter(data.splitlines())
-        data = {}
-
-        for line in line_iterator:
+        result = {}
+        for line in data.splitlines():
             line = line.strip()
             self.log.debug("PyBird: parse status: %s", line)
             (field_number, line) = self._extract_field_number(line)
 
-            if field_number in self.ignored_field_numbers:
-                continue
-
             if field_number == 1000:
-                data['version'] = line.split(' ')[1]
-
+                result['version'] = line.split()[1]
             elif field_number == 1011:
-                # Parse the status section, which looks like:
-                # 1011-Router ID is 195.69.146.34
-                # Current server time is 10-01-2012 10:24:37
-                # Last reboot on 03-01-2012 12:46:40
-                # Last reconfiguration on 03-01-2012 12:46:40
-                data['router_id'] = self._parse_router_status_line(line)
-
-                line = next(line_iterator)  # skip current server time
-                self.log.debug("PyBird: parse status: %s", line)
-
-                line = next(line_iterator)
-                self.log.debug("PyBird: parse status: %s", line)
-                data['last_reboot'] = self._parse_router_status_line(
-                    line, parse_date=True)
-
-                line = next(line_iterator)
-                self.log.debug("PyBird: parse status: %s", line)
-                data['last_reconfiguration'] = self._parse_router_status_line(
-                    line, parse_date=True)
-
-        return data
+                result['router_id'] = self._parse_router_status_line(line)
+            # BIRD 3 adds a Hostname line before the timestamps.
+            elif line.startswith('Last reboot on '):
+                result['last_reboot'] = self._parse_router_status_line(line, parse_date=True)
+            elif line.startswith('Last reconfiguration on '):
+                result['last_reconfiguration'] = self._parse_router_status_line(line, parse_date=True)
+        return result
 
     def _parse_configure(self, data):
         """
@@ -184,7 +166,7 @@ class PyBird(object):
             0019 Nothing to do
         """
         error_fields = (19, 8002)
-        success_fields = (3, 4, 18, 20)
+        success_fields = (3, 4, 5, 18, 20)
 
         for line in data.splitlines():
             self.log.debug("PyBird: parse configure: %s", line)
@@ -194,7 +176,7 @@ class PyBird(object):
                 if not self.config_file:  # in case config file isn't set, set it
                     self.config_file = line.split(' ')[3]
 
-            elif fieldnum in error_fields:
+            elif fieldnum in error_fields or (fieldnum and fieldnum >= 8000):
                 raise ValueError('Unable to parse the line:"%s"' % line)
 
             elif fieldnum in success_fields:
@@ -207,11 +189,12 @@ class PyBird(object):
         optionally (if parse_date=True), parse it into a datetime"""
         data = line.strip().split(' ', 3)[-1]
         if parse_date:
-            try:
-                return datetime.strptime(data, '%Y-%m-%d %H:%M:%S.%f')
-            # old versions of bird used DD-MM-YYYY
-            except ValueError:
-                return datetime.strptime(data, '%d-%m-%Y %H:%M:%S.%f')
+            for date in ('%Y-%m-%d', '%d-%m-%Y'):
+                try:
+                    return datetime.strptime(data, date + ' %H:%M:%S' + ('.%f' if '.' in data else ''))
+                except ValueError:
+                    pass
+            raise ValueError('Invalid BIRD status timestamp: %s' % data)
         else:
             return data
 
@@ -653,13 +636,9 @@ class PyBird(object):
 
     def _send_query(self, query):
         self.log.debug("PyBird: query: %s", query)
-        try:
-            if self.hostname:
-                return self._remote_query(query)
-            else:
-                return self._socket_query(query)
-        except Exception as e:
-            return 'Error sending query to bird! details:\n' + str(e)
+        if self.hostname:
+            return self._remote_query(query)
+        return self._socket_query(query)
 
     def _remote_query(self, query):
         """
@@ -675,29 +654,22 @@ class PyBird(object):
         the response.
         """
 
-        def _is_stream_done(stream):
-            finish_codes = ["\n0000",  # OK
-                            "\n0003",  # Reconfigured
-                            "\n0004",  # Reconfiguration in progress
-                            "\n0013",  # Status report
-                            "\n0020",  # Configuration OK
-                            "\n8001",  # Route not found
-                            "\n8002",  # Configuration file error
-                            "\n8003",  # No protocols match
-                            "\n9001"]  # Parse error
-            return any(code in stream for code in finish_codes)
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.socket.connect(self.socket_file)
-        query += '\n'
-        self.socket.send(query.encode())
-        data_list, prev_data = [''], None
-        while not _is_stream_done(data_list[-1]):
-            data_list.append(self.socket.recv(self.MAX_DATA_RECV).decode())
-            if data_list[-1] == prev_data:
-                self.log.debug(data_list[-1])
-                raise ValueError("Could not read additional data from BIRD")
-            prev_data = data_list[-1]
-        return ''.join(data_list)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(5)
+            sock.connect(self.socket_file)
+            with sock.makefile('rb') as stream:
+                greeting = stream.readline()
+                if not greeting.startswith(b'0001 '):
+                    raise ValueError('Invalid BIRD greeting: %r' % greeting)
+                sock.sendall((query + '\n').encode())
+                lines = [greeting]
+                # A dash continues a reply. Only a complete line with a
+                # four-digit code and a space ends it, even across recv calls.
+                for line in stream:
+                    lines.append(line)
+                    if line.endswith(b'\n') and re.match(br'^\d{4} ', line):
+                        return b''.join(lines).decode()
+                raise ValueError('BIRD closed its control socket during a reply')
 
     def _clean_input(self, inp):
         """Clean the input string of anything not plain alphanumeric chars,

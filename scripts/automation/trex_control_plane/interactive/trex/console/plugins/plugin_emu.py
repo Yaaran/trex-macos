@@ -46,6 +46,7 @@ class Emu_Plugin(ConsolePlugin):
             raise TRexError("Trex console must be provided in order to unload emu plugin")
         
         self.console.unload_client_plugin_functions(func_prefix = Emu_Plugin.EMU_PREFIX)
+        del self.console.emu_client
         self.c.disconnect()
 
     def set_plugin_console(self, trex_console):

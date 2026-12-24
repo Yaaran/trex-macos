@@ -381,7 +381,7 @@ class CTRexServer(object):
                 if self.__reservation['user'] != user:  
                     logger.info("TRex is reserved to another user ({res_user}). Only that user is allowed to initiate new runs.".format(res_user = self.__reservation['user']))
                     return Fault(-33, "TRex is reserved to another user ({res_user}). Only that user is allowed to initiate new runs.".format(res_user = self.__reservation['user']))  # raise at client TRexRequestDenied
-            elif self.trex.get_status() != TRexStatus.Idle:
+            if self.trex.get_status() != TRexStatus.Idle:
                 err = 'TRex is already taken, cannot create another run until done.'
                 logger.info(err)
                 return Fault(-13, err) # raise at client TRexInUseError
@@ -614,6 +614,8 @@ class CTRexServer(object):
             exit(-1)
 
 class CTRex(object):
+    session_type = AsynchronousTRexSession
+
     def __init__(self):
         self.status         = TRexStatus.Idle
         self.verbose_status = 'TRex is Idle'
@@ -711,7 +713,7 @@ class CTRex(object):
 
         self.zmq_monitor.first_dump = True
         self.errcode    = None
-        self.session    = AsynchronousTRexSession(self, trex_launch_path, trex_cmd)
+        self.session    = self.session_type(self, trex_launch_path, trex_cmd)
         self.session.start()
         self.expect_trex.set()
 

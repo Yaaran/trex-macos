@@ -239,7 +239,10 @@ public:
         if ( m_skip > 0 && p->m_cnt != 0) {
             *program += m_skip;
         }
-        uint32_t val = m_min_val + (vm_rand16(&p->m_seed)  % (int)(m_max_val - m_min_val + 1));
+        // The packed VM state can put the seed at an unaligned offset.
+        uint32_t seed = p->m_seed;
+        uint32_t val = m_min_val + (vm_rand16(&seed) % (int)(m_max_val - m_min_val + 1));
+        p->m_seed = seed;
         p->m_val= (uint8_t)(val);
         p->m_cnt++;
     }
@@ -265,7 +268,9 @@ public:
         if ( m_skip > 0 && p->m_cnt != 0) {
             *program += m_skip;
         }
-        uint32_t val = m_min_val + (vm_rand16(&p->m_seed)  % (int)(m_max_val - m_min_val + 1)); 
+        uint32_t seed = p->m_seed;
+        uint32_t val = m_min_val + (vm_rand16(&seed) % (int)(m_max_val - m_min_val + 1));
+        p->m_seed = seed;
         p->m_val= (uint16_t)(val);
         p->m_cnt++;
     }
@@ -292,7 +297,9 @@ public:
         if ( m_skip > 0 && p->m_cnt != 0) {
             *program += m_skip;
         }
-        uint32_t val = m_min_val + (vm_rand32(&p->m_seed)  % ((uint64_t)m_max_val - m_min_val + 1)); 
+        uint32_t seed = p->m_seed;
+        uint32_t val = m_min_val + (vm_rand32(&seed) % ((uint64_t)m_max_val - m_min_val + 1));
+        p->m_seed = seed;
         p->m_val= val;
         p->m_cnt++;
     }
@@ -318,13 +325,15 @@ public:
         if ( m_skip > 0 && p->m_cnt != 0) {
             *program += m_skip;
         }
+        uint32_t seed = p->m_seed;
         uint64_t val;
         if ((m_max_val - m_min_val) == UINT64_MAX) {
-            val = vm_rand64(&p->m_seed);
+            val = vm_rand64(&seed);
         } else {
-            val = m_min_val + ( vm_rand64(&p->m_seed)  % ( (uint64_t)m_max_val - m_min_val + 1) );
+            val = m_min_val + (vm_rand64(&seed) % ((uint64_t)m_max_val - m_min_val + 1));
         }
-        
+        p->m_seed = seed;
+
         p->m_val= val;
         p->m_cnt++;
     }

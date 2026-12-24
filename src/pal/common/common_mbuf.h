@@ -18,6 +18,14 @@ limitations under the License.
 */
 #include <assert.h>
 
+static inline void *&trex_mbuf_tunnel(rte_mbuf_t *m) {
+#if defined(__APPLE__) && defined(RTE_DPDK)
+    return *RTE_MBUF_DYNFIELD(m, trex_tunnel_offset, void **);
+#else
+    return m->dynfield_ptr;
+#endif
+}
+
 static inline void add_vlan(rte_mbuf_t *m, uint16_t vlan_id) {
     m->ol_flags |= RTE_MBUF_F_TX_VLAN;
     assert(m->l2_len!=0);

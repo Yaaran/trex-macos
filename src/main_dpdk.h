@@ -24,6 +24,10 @@
 #include "bp_sim.h"
 #include "dpdk_port_map.h"
 #include "trex_modes.h"
+#ifdef __APPLE__
+#include "trex_darwin_rss.h"
+#include "trex_darwin_tx.h"
+#endif
 
 // These are statistics for packets we send, and do not expect to get back (Like ARP)
 // We reduce them from general statistics we report (and report them separately, so we can keep the assumption
@@ -78,7 +82,7 @@ class CPhyEthIF  {
         m_rx_queue       = 0;
         m_stats_err_cnt  = 0;
         m_is_dummy       = false;
-        m_dev_tx_offload_needed =0;
+        m_sw_tx_checksum = false;
         m_stats.Clear();
     }
     virtual ~CPhyEthIF() {}
@@ -112,12 +116,15 @@ class CPhyEthIF  {
     virtual int set_port_rcv_all(bool is_rcv);
     virtual inline bool is_dummy() { return m_is_dummy; }
     virtual void start();
-    virtual void stop();
+    virtual bool stop();
     virtual void disable_flow_control();
     virtual void dump_stats(FILE *fd);
     virtual void set_ignore_stats_base(CPreTestStats &pre_stats);
     virtual bool get_extended_stats();
     virtual void update_counters();
+#ifdef __APPLE__
+    bool stats_valid() const { return m_stats_err_cnt == 0; }
+#endif
 
     virtual void stats_clear();
 
@@ -157,7 +164,7 @@ class CPhyEthIF  {
         /* assume that IP pseudo header checksum was already caclulated */
         if (rte_raw_cksum_mbuf(m, csum_start, rte_pktmbuf_pkt_len(m) - csum_start, &csum) < 0)
             return;
-        csum = (csum != 0xffff) ? ~csum: csum;
+        csum = ~csum;
 
         if (((m->ol_flags & RTE_MBUF_F_TX_L4_MASK) == RTE_MBUF_F_TX_TCP_CKSUM) &&
             !(tx_offload & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)) {
@@ -169,7 +176,8 @@ class CPhyEthIF  {
                     !(tx_offload & RTE_ETH_TX_OFFLOAD_UDP_CKSUM)) {
             struct rte_udp_hdr *udp_hdr = rte_pktmbuf_mtod_offset(m, struct rte_udp_hdr *, csum_start);
 
-            udp_hdr->dgram_cksum = csum;
+            // Only UDP reserves an all-zero field for an omitted checksum.
+            udp_hdr->dgram_cksum = csum ? csum : 0xffff;
             m->ol_flags &= ~RTE_MBUF_F_TX_L4_MASK;     /* RTE_MBUF_F_TX_L4_NO_CKSUM is 0 */
         }
 
@@ -198,10 +206,15 @@ class CPhyEthIF  {
 
     inline uint16_t HOT_FUNC tx_burst(uint16_t queue_id, struct rte_mbuf **tx_pkts, uint16_t nb_pkts) {
         if (likely( !m_is_dummy )) {
-            if (unlikely(m_dev_tx_offload_needed)) {
-                tx_burst_offload_csum(tx_pkts, nb_pkts, m_dev_tx_offload_needed);
+            if (unlikely(m_sw_tx_checksum)) {
+                tx_burst_offload_csum(tx_pkts, nb_pkts, 0);
             }
-            return rte_eth_tx_burst(m_repid, queue_id, tx_pkts, nb_pkts);
+            const uint16_t sent = rte_eth_tx_burst(m_repid, queue_id, tx_pkts, nb_pkts);
+#ifdef __APPLE__
+            if (unlikely(sent < nb_pkts))
+                m_tx_stats.record(queue_id, nb_pkts, sent);
+#endif
+            return sent;
         } else {
             for (int i=0; i<nb_pkts;i++) {
                 rte_pktmbuf_free(tx_pkts[i]);
@@ -209,6 +222,9 @@ class CPhyEthIF  {
             return nb_pkts;
         }
     }
+#ifdef __APPLE__
+    DarwinTxStats &tx_stats() { return m_tx_stats; }
+#endif
     inline uint16_t  HOT_FUNC rx_burst(uint16_t queue_id, struct rte_mbuf **rx_pkts, uint16_t nb_pkts) {
         if (likely( !m_is_dummy )) {
             return rte_eth_rx_burst(m_repid, queue_id, rx_pkts, nb_pkts);
@@ -242,10 +258,17 @@ class CPhyEthIF  {
     TRexPortAttr * get_port_attr() { return m_port_attr; }
 
     virtual void configure_rss();
+#ifdef __APPLE__
+    bool configure_shared_rx();
+    bool shared() const { return CGlobalInfo::m_options.m_shared_port[m_tvpid]; }
+#endif
 
     void dev_flush();
 
 private:
+#ifdef __APPLE__
+    bool refresh_stats(bool retry);
+#endif
     void conf_hardware_astf_rss();
     void conf_multi_rx();
 
@@ -272,7 +295,16 @@ private:
     tvpid_t                  m_tvpid;
     repid_t                  m_repid;
     uint8_t                  m_rx_queue;
-    uint8_t                  m_dev_tx_offload_needed;
+    bool                     m_sw_tx_checksum;
+#ifdef __APPLE__
+    DarwinAstfRss            m_astf_rss;
+    DarwinTxStats            m_tx_stats;
+    rte_flow                *m_shared_flow = nullptr;
+    bool                     m_defer_rx = false;
+    bool                     m_defer_tx = false;
+    bool                     m_started = false;
+    bool                     m_watch_removal = false;
+#endif
     uint64_t                 m_sw_try_tx_pkt;
     uint64_t                 m_sw_tx_drop_pkt;
     uint32_t                 m_stats_err_cnt;
@@ -315,7 +347,7 @@ class CPhyEthIFDummy : public CPhyEthIF {
     void configure_rx_duplicate_rules() {}
     int set_port_rcv_all(bool) { return 0; }
     void start() {}
-    void stop() {}
+    bool stop() override { return true; }
     void disable_flow_control() {}
     void dump_stats(FILE *) {}
     void set_ignore_stats_base(CPreTestStats &) {}

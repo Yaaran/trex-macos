@@ -47,7 +47,14 @@ limitations under the License.
 /* this is a hack for get_port_status */
 #include "stl/trex_stl_port.h"
 
-#ifdef RTE_DPDK
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__APPLE__) && defined(RTE_DPDK)
+    #include "trex_version.h"
+    #include "trex_darwin_routes.h"
+#elif defined(RTE_DPDK)
     #include <../linux_dpdk/version.h>
 #endif
 
@@ -104,6 +111,30 @@ TREX_RPC_CMD(TrexRpcCmdGetPortStats,          "get_port_stats");
 TREX_RPC_CMD(TrexRpcCmdGetPortXStatsValues,   "get_port_xstats_values");
 TREX_RPC_CMD(TrexRpcCmdGetPortXStatsNames,    "get_port_xstats_names");
 TREX_RPC_CMD(TrexRpcCmdSetPortAttr,           "set_port_attr");
+#if defined(__APPLE__) && defined(RTE_DPDK)
+TREX_RPC_CMD_OWNED(TrexRpcCmdSetTxRoutes, "set_tx_routes");
+TREX_RPC_CMD(TrexRpcCmdGetTxRoutes, "get_tx_routes");
+
+trex_rpc_cmd_rc_e
+TrexRpcCmdSetTxRoutes::_run(const Json::Value &params, Json::Value &result) {
+    const auto port = parse_port(params, result);
+    const auto &routes = parse_array(params, "routes", result);
+    try {
+        trex_tx_routes[port].replace(routes);
+    } catch (const std::exception &e) {
+        generate_execute_err(result, e.what());
+    }
+    result["result"]["count"] = routes.size();
+    return TREX_RPC_CMD_OK;
+}
+
+trex_rpc_cmd_rc_e
+TrexRpcCmdGetTxRoutes::_run(const Json::Value &params, Json::Value &result) {
+    const auto port = parse_port(params, result);
+    result["result"]["routes"] = trex_tx_routes[port].status();
+    return TREX_RPC_CMD_OK;
+}
+#endif
 TREX_RPC_CMD_EXT(TrexRpcCmdSetL2,             "set_l2",
     void process_results(uint64_t ticket_id, const Json::Value &params, Json::Value &result);
 );
@@ -334,7 +365,11 @@ TrexRpcPublishNow::_run(const Json::Value &params, Json::Value &result) {
     uint32_t key  = parse_uint32(params, "key", result);
     bool baseline = parse_bool(params, "baseline", result);
 
-    get_platform_api().publish_async_data_now(key, baseline);
+    try {
+        get_platform_api().publish_async_data_now(key, baseline);
+    } catch (const TrexException &ex) {
+        generate_execute_err(result, ex.what());
+    }
 
     result["result"] = Json::objectValue;
     return (TREX_RPC_CMD_OK);
@@ -377,7 +412,12 @@ TrexRpcCmdGetVersion::_run(const Json::Value &params, Json::Value &result) {
  */
 string
 TrexRpcCmdGetSysInfo::get_cpu_model() {
-
+#ifdef __APPLE__
+    char model[256];
+    size_t len = sizeof(model);
+    if (sysctlbyname("machdep.cpu.brand_string", model, &len, nullptr, 0) == 0)
+        return model;
+#else
     static const string cpu_prefix_x86 = "model name";
     static const string cpu_prefix_ppc = "cpu";
     static const string model_prefix_ppc = "POWER";
@@ -417,6 +457,7 @@ TrexRpcCmdGetSysInfo::get_cpu_model() {
         }
     }
 
+#endif
     return "unknown";
 }
 
@@ -483,6 +524,11 @@ TrexRpcCmdGetSysInfo::_run(const Json::Value &params, Json::Value &result) {
         port_json["numa"]         = port_info.numa_node;
         port_json["hw_mac"]       = utl_macaddr_to_str(port_info.hw_macaddr);
         port_json["stack"]        = port.second->get_stack_name();
+#ifdef __APPLE__
+        // The same PMD serves physical RDMA links and private loop endpoints.
+        if (!port_info.loop_device.empty())
+            port_json["loop_device"] = port_info.loop_device;
+#endif
 
         port_json["description"]  = api.getPortAttrObj(i)->get_description();
         
@@ -536,7 +582,11 @@ TrexRpcCmdGetSysInfo::_run(const Json::Value &params, Json::Value &result) {
  */
 trex_rpc_cmd_rc_e
 TrexRpcCmdGetGlobalStats::_run(const Json::Value &params, Json::Value &result) {
-    get_platform_api().global_stats_to_json(result["result"]);
+    try {
+        get_platform_api().global_stats_to_json(result["result"]);
+    } catch (const TrexException &ex) {
+        generate_execute_err(result, ex.what());
+    }
     return (TREX_RPC_CMD_OK);
 }
 
@@ -1599,6 +1649,10 @@ TrexRpcCmdCapture::parse_cmd_remove(const Json::Value &params, Json::Value &resu
         if (!rc) {
             generate_execute_err(result, rc.get_err());
         }
+        // "capture clear" can remove a running recorder without stopping it.
+        if (get_is_stateless() && get_dpdk_mode()->dp_rx_queues()) {
+            get_stx()->unset_capture_feature();
+        }
         
         result["result"] = Json::objectValue;
         
@@ -1786,6 +1840,10 @@ TrexRpcCmdsCommon::TrexRpcCmdsCommon() : TrexRpcComponent("common") {
     m_cmds.push_back(new TrexRpcCmdShutdown(this));
     m_cmds.push_back(new TrexRpcCmdGetUtilization(this));
     m_cmds.push_back(new TrexRpcCmdSetPortAttr(this));
+#if defined(__APPLE__) && defined(RTE_DPDK)
+    m_cmds.push_back(new TrexRpcCmdSetTxRoutes(this));
+    m_cmds.push_back(new TrexRpcCmdGetTxRoutes(this));
+#endif
     m_cmds.push_back(new TrexRpcCmdGetOwner(this));
     m_cmds.push_back(new TrexRpcCmdGetPortXStatsNames(this));
     m_cmds.push_back(new TrexRpcCmdGetPortXStatsValues(this));

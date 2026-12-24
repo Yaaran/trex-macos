@@ -21,6 +21,7 @@
 
 #include "trex_driver_base.h"
 #include "trex_driver_defines.h"
+#ifndef __APPLE__
 #include "trex_driver_bnxt.h"
 #include "trex_driver_i40e.h"
 #include "trex_driver_igb.h"
@@ -30,8 +31,53 @@
 #include "trex_driver_ice.h"
 #include "trex_driver_ntacc.h"
 #include "trex_driver_vic.h"
+#endif
 #include "trex_driver_virtual.h"
 
+#ifdef __APPLE__
+// A shared device may receive only the application's exact MAC. Console
+// operations must also preserve host link state and cumulative counters.
+class DarwinSharedPortAttr final : public DpdkTRexPortAttr {
+public:
+    DarwinSharedPortAttr(tvpid_t port, repid_t dev)
+        : DpdkTRexPortAttr(port, dev, false, false, false, false, true) {}
+
+    int set_multicast(bool) override { return -ENOTSUP; }
+    int set_link_up(bool) override { return -ENOTSUP; }
+    int set_led(bool) override { return -ENOTSUP; }
+    int add_mac(char *) override { return -ENOTSUP; }
+    int set_vxlan_fs(vxlan_fs_ports_t &) override { return -ENOTSUP; }
+    void reset_xstats() override {}
+};
+
+// One queue per worker, no reserved filter queue. Configure ASTF RSS on
+// each capable port independently, including pairs spanning different PMDs.
+class CTRexDarwinDriver final : public CTRexExtendedDriverVirtBase {
+public:
+    CTRexDarwinDriver() { m_cap = tdCAP_ONE_QUE | tdCAP_MULTI_QUE; }
+    static CTRexExtendedDriverBase *create() { return new CTRexDarwinDriver; }
+
+    void update_configuration(port_cfg_t *cfg) override {
+        cfg->tx_offloads.common_best_effort = 0;
+        cfg->tx_offloads.astf_best_effort = 0;
+        cfg->m_port_conf.rxmode.offloads = 0;
+    }
+    bool is_support_for_rx_scatter_gather() override { return false; }
+    bool get_extended_stats(CPhyEthIF *port, CPhyEthIFStats *stats) override {
+        return get_extended_stats_fixed(port, stats, 4, 4);
+    }
+    TRexPortAttr *create_port_attr(tvpid_t tvpid, repid_t repid) override {
+        if (CGlobalInfo::m_options.m_shared_port[tvpid])
+            return new DarwinSharedPortAttr(tvpid, repid);
+        rte_eth_dev_info info = {};
+        if (rte_eth_dev_info_get(repid, &info) != 0)
+            rte_exit(EXIT_FAILURE, "Cannot get port %u capabilities\n", repid);
+        rte_pci_device device;
+        const bool pci = fill_pci_dev(&info, &device);
+        return new DpdkTRexPortAttr(tvpid, repid, !pci, false, pci, false, pci);
+    }
+};
+#endif
 
 
 port_cfg_t::port_cfg_t() {
@@ -134,6 +180,17 @@ CTRexExtendedDriverBase* CTRexExtendedDriverDb::get_drv() {
 }
 
 CTRexExtendedDriverDb::CTRexExtendedDriverDb() {
+#ifdef __APPLE__
+    register_driver("net_thunderbolt", CTRexDarwinDriver::create);
+    register_driver("net_pcap", CTRexDarwinDriver::create);
+    register_driver("net_igc", CTRexDarwinDriver::create);
+    // rte_eth_dev_info_get reports the common PCI driver for net/mlx5.
+    register_driver("mlx5_pci", CTRexDarwinDriver::create);
+    register_driver("net_mlx4", CTRexDarwinDriver::create);
+    register_driver("net_mana", CTRexDarwinDriver::create);
+    register_driver("net_ntacc", CTRexDarwinDriver::create);
+    register_driver("net_bnxt", CTRexDarwinDriver::create);
+#else
     register_driver(std::string("net_bnxt"),CTRexExtendedDriverBnxt::create);
     register_driver(std::string("net_ixgbe"),CTRexExtendedDriverBase10G::create);
     register_driver(std::string("net_igc"),CTRexExtendedDriverBase2500M::create);
@@ -164,6 +221,7 @@ CTRexExtendedDriverDb::CTRexExtendedDriverDb() {
     register_driver(std::string("net_memif"),CTRexExtendedDriverMemif::create);
     register_driver(std::string("net_tap"),CTRexExtendedDriverAfPacket::create);
     register_driver(std::string("net_failsafe"),CTRexExtendedDriverAzure::create);
+#endif
 
     m_driver_was_set=false;
     m_dummy_selector_created=false;

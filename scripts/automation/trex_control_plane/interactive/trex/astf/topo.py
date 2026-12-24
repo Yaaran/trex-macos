@@ -1,4 +1,5 @@
-import importlib
+import importlib.util
+import ipaddress
 import json
 import yaml
 import os
@@ -103,7 +104,7 @@ class TopoGW(object):
 
 
 class TopoVIF(object):
-    def __init__(self, port_id, src_mac, src_ipv4 = '', src_ipv6 = '', vlan = 0):
+    def __init__(self, port_id, src_mac, src_ipv4 = '', src_ipv6 = '', vlan = 0, outer_tpid=0x8100):
         '''
         Source MAC and VLAN are taken from here for traffic.
 
@@ -115,9 +116,11 @@ class TopoVIF(object):
             src_ipv4: string
                 IPv4 address of interface. If specified, used in resolve, otherwise taken from TRex port.
             src_ipv6: string
-                IPv6 address of interface. Currently not used.
-            vlan: int
-                VLAN ID, will be used in traffic and in resolve process.
+                An IPv6-only VIF supplies the upper 96 bits of the client address.
+            vlan: int or list
+                An untagged port (0), a VLAN ID, or [outer, inner].
+            outer_tpid: int
+                Ethernet type of the outer tag, 0x8100 or 0x88a8.
         '''
         trex_port, sub_if = split_port_str(port_id)
 
@@ -131,12 +134,22 @@ class TopoVIF(object):
             raise TRexError('src_ipv4 is not valid IPv4 address: %s' % src_ipv4)
         if src_ipv6 and not is_valid_ipv6(src_ipv6):
             raise TRexError('src_ipv6 is not valid IPv6 address: %s' % src_ipv6)
-        if vlan is None:
-            vlan = 0
+        if src_ipv6 and not src_ipv4:
+            address = ipaddress.IPv6Address(src_ipv6)
+            if address.is_unspecified or address.is_multicast:
+                raise TRexError('Expected a unicast IPv6 address: %s' % src_ipv6)
+        if vlan is None or (type(vlan) is int and vlan == 0):
+            tags = []
+        elif type(vlan) is int:
+            tags = [vlan]
+        elif isinstance(vlan, (list, tuple)) and len(vlan) == 2:
+            tags = list(vlan)
         else:
-            validate_type('vlan', vlan, int)
-            if vlan < 0 or vlan > 4096:
-                raise TRexError('Invalid value for VLAN: %s' % vlan)
+            raise TRexError('Expected a VLAN ID or [outer, inner]')
+        if any(type(tag) is not int or not 1 <= tag <= 4094 for tag in tags):
+            raise TRexError('Invalid value for VLAN: %s' % vlan)
+        if type(outer_tpid) is not int or outer_tpid not in (0x8100, 0x88a8) or (not tags and outer_tpid != 0x8100):
+            raise TRexError('Invalid outer VLAN TPID: %s' % outer_tpid)
 
         self.port_id   = port_id
         self.trex_port = trex_port
@@ -144,7 +157,8 @@ class TopoVIF(object):
         self.src_mac   = src_mac
         self.src_ipv4  = src_ipv4
         self.src_ipv6  = src_ipv6
-        self.vlan      = vlan
+        self.vlan      = tags if len(tags) == 2 else (tags[0] if tags else 0)
+        self.outer_tpid = outer_tpid
 
     def get_data(self, to_server):
         d = {}
@@ -152,6 +166,8 @@ class TopoVIF(object):
         d['src_ipv4']  = self.src_ipv4
         d['src_ipv6']  = self.src_ipv6
         d['vlan']      = self.vlan
+        if self.outer_tpid != 0x8100:
+            d['outer_tpid'] = self.outer_tpid
         if to_server:
             d['trex_port'] = self.trex_port
             d['sub_if']    = self.sub_if
@@ -161,7 +177,7 @@ class TopoVIF(object):
 
     def to_code(self):
         data = self.get_data(False)
-        return "TopoVIF('{port_id}', '{src_mac}', '{src_ipv4}', '{src_ipv6}', {vlan})".format(**data)
+        return "TopoVIF('{port_id}', '{src_mac}', '{src_ipv4}', '{src_ipv6}', {vlan}, outer_tpid={tpid:#x})".format(tpid=self.outer_tpid, **data)
 
 
 class ASTFTopology(object):
@@ -298,11 +314,11 @@ class ASTFTopologyManager(object):
                 if vif_id in vif_ids:
                     raise TRexError('Duplicate VIF - %s' % vif.port_id)
                 vif_ids[vif_id] = vif
-                vif_mac = vif.src_mac
+                vif_mac = (vif.src_mac.lower(), str(vif.vlan), vif.outer_tpid)
                 if vif_mac in vif_macs:
-                    raise TRexError('Duplicate VIF MAC: %s' % vif_mac)
+                    raise TRexError('Duplicate VIF MAC: %s on VLAN %s' % (vif.src_mac, vif.vlan))
                 vif_macs[vif_mac] = vif
-                if not prom_enabled and vif_mac != port_src_mac:
+                if not prom_enabled and vif.src_mac != port_src_mac:
                     prom_warnings[port_id] = 1
 
             for gw in port_topo.gws:
@@ -329,8 +345,7 @@ class ASTFTopologyManager(object):
             raise TRexError('Topology is already loaded, clear it first')
 
         if not isinstance(topology, ASTFTopology):
-            x = os.path.basename(topology).split('.')
-            suffix = x[1] if len(x) == 2 else topology
+            suffix = os.path.splitext(topology)[1][1:]
 
             if suffix == 'py':
                 topology = self.load_py(topology, **kw)
@@ -344,13 +359,22 @@ class ASTFTopologyManager(object):
             else:
                 raise TRexError("Unknown topology file type: '%s'" % suffix)
 
+        if topology.is_empty():
+            raise TRexError('Loaded topology is empty!')
+        self.set_topology(topology)
+
+    def set_topology(self, topology, upload=False):
+        """Validate a snapshot before replacing the current per-port topology."""
         topo_per_port = self.split_per_port(topology)
         self.validate_topo(topo_per_port)
+        if upload:
+            # The first topo_fragment replaces the previous server topology.
+            # EMU already resolved every gateway; no separate clear or ARP is needed.
+            if topology.is_empty() or any(not gw.dst_mac for gw in topology.gws):
+                raise TRexError('Expected a nonempty topology with resolved gateways')
+            self._upload(json.dumps(topology.get_data(), sort_keys=True))
         for port_id, port in self.client.ports.items():
             port.topo = topo_per_port[port_id]
-
-        if self.is_empty():
-            raise TRexError('Loaded topology is empty!')
 
 
     @staticmethod
@@ -363,9 +387,9 @@ class ASTFTopologyManager(object):
         sys.path.insert(0, basedir)
 
         try:
-            file   = os.path.basename(python_file).split('.')[0]
-            module = __import__(file, globals(), locals(), [], 0)
-            importlib.reload(module)
+            spec = importlib.util.spec_from_file_location('trex_topology', python_file)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
 
             topo = module.get_topo(**kw)
             if not isinstance(topo, ASTFTopology):
@@ -382,16 +406,18 @@ class ASTFTopologyManager(object):
 
     @staticmethod
     def from_data(data):
+        if not isinstance(data, dict):
+            raise TRexError('Expected a topology mapping with vifs and/or gws')
         gws = data.get('gws')
-        if not gws:
+        if gws is None:
             gws = []
         elif type(gws) is not list:
-            raise TRexError("Type of gws section in JSON must be a list")
+            raise TRexError("Type of gws section must be a list")
         vifs = data.get('vifs')
-        if not vifs:
+        if vifs is None:
             vifs = []
         elif type(vifs) is not list:
-            raise TRexError("Type of vifs section in JSON must be a list")
+            raise TRexError("Type of vifs section must be a list")
 
         topo = ASTFTopology()
         for vif_data in vifs:
@@ -403,28 +429,22 @@ class ASTFTopologyManager(object):
 
     @staticmethod
     def load_json(filename):
-        if not os.path.isfile(filename):
-            raise TRexError("File '%s' does not exist" % filename)
-
-        # read the content
-        with open(filename) as f:
-            file_str = f.read()
-
-        data = json.loads(file_str)
-        return ASTFTopologyManager.from_data(data)
+        return ASTFTopologyManager._load_data(filename, json.load)
 
 
     @staticmethod
     def load_yaml(filename):
+        return ASTFTopologyManager._load_data(filename, yaml.safe_load)
+
+    @staticmethod
+    def _load_data(filename, loader):
         if not os.path.isfile(filename):
             raise TRexError("File '%s' does not exist" % filename)
-
-        # read the content
-        with open(filename) as f:
-            file_str = f.read()
-
-        data = yaml.load(file_str)
-        return ASTFTopologyManager.from_data(data)
+        try:
+            with open(filename) as f:
+                return ASTFTopologyManager.from_data(loader(f))
+        except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as e:
+            raise TRexError("Could not load topology '%s': %s" % (filename, e))
 
 
     def clear(self):
@@ -473,6 +493,8 @@ class ASTFTopologyManager(object):
                 if gw.dst_type == DST_IPv4:
                     if gw.sub_if:
                         vif = vifs[gw.port_id]
+                        if vif.outer_tpid != 0x8100:
+                            raise TRexError('Provide a resolved gateway MAC for an 802.1ad VIF')
                         vlan = vif.vlan or None
                         service_key = '%s - %s' % (dst, [vlan])
                         service = service_per_dest.get(service_key)
@@ -516,25 +538,27 @@ class ASTFTopologyManager(object):
 
         if ports is None:
             self.info(status + ', uploading to server')
-            rc = self.client._upload_fragmented('topo_fragment', self.to_json())
-            if not rc:
-                raise TRexError('Could not upload topology: %s' % rc.err())
+            self._upload(self.to_json())
         else:
             self.info(status)
 
+    def _upload(self, data):
+        rc = self.client._upload_fragmented('topo_fragment', data)
+        if not rc:
+            raise TRexError('Could not upload topology: %s' % rc.err())
 
     def show(self, ports = None):
         if self.is_empty():
             self.info('Topology is empty!')
             return
-        print(ports)
-
         if ports is None:
             port_ids = self.client.ports.keys()
         else:
             port_ids = listify(ports)
-        print(port_ids)
 
+        for port_id in port_ids:
+            if port_id not in self.client.ports:
+                raise TRexError('Invalid topology port: %s' % port_id)
         sorted_ports = [self.client.ports[port_id] for port_id in sorted(port_ids)]
         sorted_topo = [port.topo for port in sorted_ports]
 
@@ -550,13 +574,13 @@ class ASTFTopologyManager(object):
             vifs_dict = dict([(vif.port_id, index) for index, vif in enumerate(topo.vifs)])
             for vif_id in sorted(vifs_dict.keys()):
                 vif = topo.vifs[vifs_dict[vif_id]]
-                vlan = vif.vlan or '-'
+                vlan = '/'.join(map(str, vif.vlan)) if isinstance(vif.vlan, list) else (vif.vlan or '-')
                 ipv4 = vif.src_ipv4 or '-'
                 ipv6 = vif.src_ipv6 or '-'
                 max_ipv6_len = max(max_ipv6_len, len(ipv6))
                 max_port_id  = max(max_port_id, len(vif_id))
                 vifs_table.add_row([vif_id, vif.src_mac, vlan, ipv4, ipv6])
-        vifs_table.set_cols_width([max_port_id, 17, 4, 15, max_ipv6_len])
+        vifs_table.set_cols_width([max_port_id, 17, 9, 15, max_ipv6_len])
         print_table_with_header(vifs_table, untouched_header = vifs_table.title, buffer = sys.stdout)
 
         gws_table = TRexTextTable('Gateways for traffic')
@@ -631,11 +655,7 @@ class ASTFTopologyManager(object):
         topo_data = rc.data().get('topo_data')
         if topo_data is None:
             raise TRexError('Server response is expected to have "topo_data" key')
-        topology = self.from_data(topo_data)
-        topo_per_port = self.split_per_port(topology)
-        self.validate_topo(topo_per_port)
-        for port_id, port in self.client.ports.items():
-            port.topo = topo_per_port[port_id]
+        self.set_topology(self.from_data(topo_data))
 
 
 

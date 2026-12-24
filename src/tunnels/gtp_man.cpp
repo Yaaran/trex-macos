@@ -55,7 +55,7 @@ int CGtpuMan::on_tx(uint8_t dir, rte_mbuf *pkt) {
         m_total_sts[dir].sts.m_err_tunnel_drops++;
         return -1;
     }
-    tunnel_cntxt_t tunnel_context = pkt->dynfield_ptr;
+    tunnel_cntxt_t tunnel_context = trex_mbuf_tunnel(pkt);
     if (!tunnel_context){
         m_total_sts[dir].sts.m_err_tunnel_no_context++;
         m_total_sts[dir].sts.m_err_tunnel_drops++;
@@ -250,7 +250,7 @@ int CGtpuMan::prepend(rte_mbuf *pkt, uint8_t dir) {
          m_total_sts[dir].sts.m_err_buf_len++;
         return -1;
     }
-    CGtpuCtx *gtp_context = (CGtpuCtx *)pkt->dynfield_ptr;
+    CGtpuCtx *gtp_context = (CGtpuCtx *)trex_mbuf_tunnel(pkt);
     EthernetHeader *eth = rte_pktmbuf_mtod(pkt, EthernetHeader *);
     VLANHeader *vh;
     uint16_t l3_offset = 0;

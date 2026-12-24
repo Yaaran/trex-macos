@@ -493,7 +493,7 @@ class TrexTUIPanelManager():
 
         self.legend += "\n{:<12}".format(self.main_panel.get_name() + ":")
 
-        for k, v in self.main_panel.get_key_actions().items():
+        for k, v in self.panel_actions().items():
             if v['show']:
                 try:
                     legend = v['legend']()
@@ -518,9 +518,10 @@ class TrexTUIPanelManager():
 
 
     # on window switch or turn on / off of the TUI we call this
-    def init (self, show_log = False, locked = False):
+    def init (self, show_log = False, locked = None):
         self.show_log = show_log
-        self.locked = locked
+        if locked is not None:
+            self.locked = locked
         self.generate_legend()
 
     def show (self, show_legend, buffer):
@@ -539,27 +540,20 @@ class TrexTUIPanelManager():
             self.log.show(buffer)
         
 
+    def panel_actions(self):
+        actions = self.main_panel.get_key_actions()
+        if not self.locked:
+            return actions
+        # A read-only dashboard must not clear statistics or change traffic.
+        return OrderedDict((key, value) for key, value in actions.items() if key not in ('c', 'p', 'r'))
+
     def handle_key (self, ch):
-        # check for the manager registered actions
-        if ch in self.key_actions:
-            msg = self.key_actions[ch]['action']()
-
-        # check for main panel actions
-        elif ch in self.main_panel.get_key_actions():
-            msg = self.main_panel.get_key_actions()[ch]['action']()
-
-        else:
+        action = self.key_actions.get(ch) or self.panel_actions().get(ch)
+        if action is None:
             return False
-
+        action['action']()
         self.generate_legend()
         return True
-
-        #if msg == None:
-        #    return False
-        #else:
-        #    if msg:
-        #        self.log.add_event(msg)
-        #    return True
             
 
     # actions
@@ -655,7 +649,12 @@ class ScreenBuffer():
     def __redraw (self):
         buffer = StringIO()
 
-        self.redraw_cb(buffer)
+        try:
+            self.redraw_cb(buffer)
+        except TRexError as exc:
+            # Keep the redraw thread alive for the next refresh or reconnect.
+            buffer = StringIO()
+            buffer.write(exc.brief() + '\n')
 
         with self.lock:
             self.snapshot = buffer
@@ -745,14 +744,80 @@ class TrexTUI():
 
     def show (self, client, save_console_history, show_log = False, locked = False):
         
-        rows, cols = os.popen('stty size', 'r').read().split()
-        if (int(rows) < TrexTUI.MIN_ROWS) or (int(cols) < TrexTUI.MIN_COLS):
+        cols, rows = os.get_terminal_size(sys.stdin.fileno())
+        if rows < TrexTUI.MIN_ROWS or cols < TrexTUI.MIN_COLS:
             raise self.ScreenSizeException(rows = rows, cols = cols)
 
         with AsyncKeys(client, self.console, save_console_history, self.tui_global_lock, locked) as async_keys:
             sys.stdout.write("\x1bc")
             self.async_keys = async_keys
             self.show_internal(show_log, locked)
+
+    def show_window(self, top=False):
+        """Host the same read-only panels in a separate macOS window."""
+        try:
+            import tkinter as tk
+        except ImportError as exc:
+            raise TRexError('Install Tk for this Python or use --tui in a terminal: %s' % exc)
+        from ..utils.text_opts import clear_formatting
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            raise TRexError('Cannot open the TRex dashboard: %s' % exc)
+        self.pm.init(locked=True)
+        self.state = self.STATE_ACTIVE
+        self.time_ts = None
+        root.title('TRex %s — %s' % (self.client.get_mode(), self.console.server))
+        root.attributes('-topmost', top)
+        text = tk.Text(root, width=self.MIN_COLS, height=self.MIN_ROWS, wrap='none',
+                       font=('Menlo', 12), background='#101820', foreground='#ecf3f6',
+                       padx=10, pady=8, state='disabled')
+        scroll = tk.Scrollbar(root, command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        text.pack(fill='both', expand=True)
+
+        def render():
+            buffer = StringIO()
+            try:
+                self.handle_state_machine()
+                self.pm.show(show_legend=True, buffer=buffer)
+                contents = clear_formatting(buffer.getvalue())
+            except TRexError as exc:
+                contents = exc.brief()
+            position = text.yview()[0]
+            text.config(state='normal')
+            text.delete('1.0', 'end')
+            text.insert('1.0', contents)
+            text.config(state='disabled')
+            text.yview_moveto(position)
+
+        timer = None
+
+        def refresh():
+            nonlocal timer
+            render()
+            timer = root.after(500, refresh)
+
+        def key(event):
+            if event.keysym == 'q':
+                root.quit()
+            elif self.pm.handle_key(event.keysym):
+                render()
+
+        root.bind('<KeyPress>', key)
+        root.protocol('WM_DELETE_WINDOW', root.quit)
+        try:
+            refresh()
+            root.mainloop()
+        finally:
+            # Release Tcl and the recursive timer callback on the main
+            # thread, before a subscriber thread can collect their cycle.
+            if timer is not None:
+                root.after_cancel(timer)
+            root.destroy()
+            del refresh, text, scroll, root
 
 
 
@@ -803,6 +868,7 @@ class TrexTUI():
         if self.state == self.STATE_ACTIVE:
             # if no connectivity - move to lost connecitivty
             if not self.client.is_connected():
+                self.reconnect_ports = self.client.get_acquired_ports()
                 self.state = self.STATE_LOST_CONT
                 self.time_ts = time.time()
 
@@ -821,7 +887,12 @@ class TrexTUI():
 
             try:
                 self.client.connect()
-                self.client.acquire()
+                # Preserve read-only sessions and partial STL acquisitions.
+                if self.reconnect_ports:
+                    if self.client.get_mode() == 'STL':
+                        self.client.acquire(ports=self.reconnect_ports)
+                    else:
+                        self.client.acquire()
                 self.state = self.STATE_ACTIVE
             except TRexError:
                 self.state = self.STATE_LOST_CONT

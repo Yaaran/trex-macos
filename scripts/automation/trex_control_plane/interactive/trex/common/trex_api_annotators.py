@@ -116,7 +116,7 @@ def console_api (name, group, require_connect = True, preserve_history = False):
             # check connection if needed
             if require_connect and not client.conn.is_connected():
                 client.logger.error(format_text("\n'{0}' cannot be executed in offline mode\n".format(name), 'bold'))
-                return
+                return RC_ERR("Client is offline")
 
             time1 = time.time()
 
@@ -124,8 +124,9 @@ def console_api (name, group, require_connect = True, preserve_history = False):
             try:
                 rc = f(*args)
 
-            except TRexConsoleNoAction as e:
-                return RC_ERR(e)
+            except TRexConsoleNoAction:
+                # argparse exits normally after printing command help.
+                return
 
             except TRexConsoleError as e:
                 return RC_ERR(e)
@@ -135,6 +136,11 @@ def console_api (name, group, require_connect = True, preserve_history = False):
                 client.logger.debug(e.get_tb())
                 client.logger.error("\n%s - " % name + format_text(e.brief() + "\n", 'bold'))
                 return RC_ERR(e.brief())
+
+            # A failed command must reach the batch runner, even when the
+            # implementation returns an RC instead of raising TRexError.
+            if isinstance(rc, RC) and not rc:
+                return rc
 
             # if got true - print time
             if rc:
@@ -172,46 +178,9 @@ def plugin_api (name, group, require_connect = False, preserve_history = False):
             preserve readline history
     """
 
-    def wrap (f):
-        @wraps(f)
-        def wrap2(*args, **kwargs):
-            client = args[0]
-
-            # check connection if needed
-            if require_connect and not client.conn.is_connected():
-                client.logger.error(format_text("\n'{0}' cannot be executed in offline mode\n".format(name), 'bold'))
-                return
-
-            time1 = time.time()
-
-            rc = None
-            try:
-                rc = f(*args)
-            except TRexConsoleNoAction as e:
-                return RC_ERR(e)
-
-            except TRexConsoleError as e:
-                return RC_ERR(e)
-
-            except TRexError as e:
-                client.logger.debug('\nAction has failed with the following error:\n')
-                client.logger.debug(e.get_tb())
-                client.logger.error("\n%s - " % name + format_text(e.brief() + "\n", 'bold'))
-                return RC_ERR(e.brief())
-
-            # if got true - print time
-            if rc:
-                delta = time.time() - time1
-                client.logger.error(format_time(delta) + "\n")
-
-            return
-
-        wrap2.api_type          = 'plugin'
-        wrap2.name              = name
-        wrap2.group             = group
-        wrap2.preserve_history  = preserve_history
-
-        return wrap2
-
+    def wrap(f):
+        method = console_api(name, group, require_connect, preserve_history)(f)
+        method.api_type = 'plugin'
+        return method
 
     return wrap

@@ -73,6 +73,9 @@
 
 
 #include <stdint.h>
+#ifdef __APPLE__
+#include <sys/time.h> // Define Darwin's clockinfo before the BSD stack's hz macro.
+#endif
 
 // <sys/kernel.h>
 #define hz              1000

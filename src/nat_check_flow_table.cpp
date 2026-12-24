@@ -20,6 +20,7 @@
 */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <string>
 #include <iostream>
@@ -230,7 +231,7 @@ void CNatCheckFlowTable::clear_old(double time) {
 }
 
 void CNatCheckFlowTable::dump(FILE *fd) {
-    fprintf(fd, "map size:%lu\n", m_map.size());
+    fprintf(fd, "map size:%" PRIu64 "\n", m_map.size());
     m_list.dump_short(fd);
 }
 

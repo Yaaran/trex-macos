@@ -34,6 +34,7 @@ limitations under the License.
 
 #include "trex_stx.h"
 #include "utl_mbuf.h"
+#include <cmath>
 
 /* stateless includes */
 #include "stl/trex_stl_stream_node.h"
@@ -56,7 +57,6 @@ uint32_t getDualPortId(uint32_t thread_id){
 
 
 CFlowYamlInfo::CFlowYamlInfo() {
-    m_dpPkt=0;
     m_server_addr=0;
     m_client_pool_idx = 0;
     m_server_pool_idx = 0;
@@ -565,10 +565,18 @@ uint8_t CPacketIndication::ProcessIpPacketProtocol(CCPacketParserCounters *m_cnt
     switch (protocol) {
     case IPHeader::Protocol::TCP :
         m_desc.SetIsTcp(true);
+        if (*offset + TCP_HEADER_LEN > m_packet->getTotalLen()) {
+            m_cnt->m_tcp_udp_pkt_length_error++;
+            return 1;
+        }
         tcp =(TCPHeader *)(packetBase +*offset);
         l4.m_tcp = tcp;
 
         tcp_header_len = tcp->getHeaderLength();
+        if (tcp_header_len < TCP_HEADER_LEN) {
+            m_cnt->m_tcp_udp_pkt_length_error++;
+            return 1;
+        }
         if ( tcp_header_len  > (5*4) ){
             // we have ip option
             m_cnt->m_tcp_header_options++;
@@ -580,7 +588,7 @@ uint8_t CPacketIndication::ProcessIpPacketProtocol(CCPacketParserCounters *m_cnt
         m_desc.SetIsUdp(true);
         udp =(UDPHeader *)(packetBase +*offset);
         l4.m_udp = udp;
-        *offset += 8;
+        *offset += UDP_HEADER_LEN;
         m_cnt->m_udp++;
         break;
     case         IPHeader::Protocol::AH:
@@ -650,7 +658,7 @@ void CPacketIndication::ProcessIpPacket(CPacketParser *parser,
         m_cnt->m_ip_header_options++;
     }
 
-    if ( (uint32_t)(ip_header_length + offset) > (uint32_t)m_packet->getTotalLen() ) {
+    if (ip_header_length < IPHeader::DefaultSize || ip_header_length > l3.m_ipv4->getTotalLength()) {
         m_cnt->m_ip_length_error++;
         return;
     }
@@ -662,7 +670,7 @@ void CPacketIndication::ProcessIpPacket(CPacketParser *parser,
         return;
     }
 
-    if( l3.m_ipv4->isNotFirstFragment() ) {
+    if (l3.m_ipv4->isFragmented()) {
         m_cnt->m_ip_not_first_fragment_error++;
         return;
     }
@@ -693,7 +701,10 @@ void CPacketIndication::ProcessIpPacket(CPacketParser *parser,
 
     // Set packet length and include padding if needed
     m_packet->pkt_len = l3.m_ipv4->getTotalLength() + getIpOffset();
-    if (m_packet->pkt_len < 60) { m_packet->pkt_len = 60; }
+    if (m_packet->pkt_len < 60) {
+        memset(packetBase + m_packet->pkt_len, 0, 60 - m_packet->pkt_len);
+        m_packet->pkt_len = 60;
+    }
 
     m_cnt->m_valid_udp_tcp++;
     m_payload_len = l3.m_ipv4->getTotalLength() - (payload_offset_from_ip);
@@ -760,11 +771,15 @@ void CPacketIndication::ProcessIpv6Packet(CPacketParser *parser,
 
     // Set packet length and include padding if needed
     uint16_t real_pkt_size = l3.m_ipv6->getPayloadLen()+ getIpOffset() + l3.m_ipv6->getHeaderLength();
+    if (offset > real_pkt_size) {
+        m_cnt->m_tcp_udp_pkt_length_error++;
+        return;
+    }
     m_packet->pkt_len = real_pkt_size;
     if (m_packet->pkt_len < 60) { m_packet->pkt_len = 60; }
 
     m_cnt->m_valid_udp_tcp++;
-    m_payload_len = l3.m_ipv6->getPayloadLen();
+    m_payload_len = real_pkt_size - offset;
     m_payload     = (uint8_t *)(packetBase +offset);
 
     m_packet_padding = m_packet->getTotalLen() -  real_pkt_size;
@@ -778,19 +793,23 @@ static uint8_t cbuff[MAX_PKT_SIZE];
 bool CPacketIndication::ConvertPacketToIpv6InPlace(CCapPktRaw * pkt,
                                                        int offset){
 
+    IPHeader *ipv4 = (IPHeader *) (pkt->raw+offset);
+    if (ipv4->getVersion() != 4 || ipv4->isFragmented() || ipv4->getHeaderLength() < IPHeader::DefaultSize ||
+        ipv4->getTotalLength() < ipv4->getHeaderLength() ||
+        offset + ipv4->getTotalLength() > pkt->pkt_len ||
+        offset + IPv6Header::DefaultSize + ipv4->getTotalLength() - ipv4->getHeaderLength() >= MAX_PKT_SIZE)
+        return false;
+
     // Copy l2 data and set l2 type to ipv6
     memcpy(cbuff, pkt->raw, offset);
-    *(uint16_t*)(cbuff+12) = PKT_HTONS(EthernetHeader::Protocol::IPv6);
+    const uint16_t type = PKT_HTONS(EthernetHeader::Protocol::IPv6);
+    memcpy(cbuff + offset - sizeof(type), &type, sizeof(type));
 
     // Create the ipv6 header
-    IPHeader *ipv4 = (IPHeader *) (pkt->raw+offset);
     IPv6Header *ipv6 = (IPv6Header *) (cbuff+offset);
     uint8_t ipv6_hdrlen = ipv6->getHeaderLength();
     memset((char *)ipv6,0,ipv6_hdrlen);
     ipv6->setVersion(6);
-    if (ipv4->getTotalLength() < ipv4->getHeaderLength()) {
-        return(false);
-    }
     // Calculate the payload length
     uint16_t p_len = ipv4->getTotalLength() - ipv4->getHeaderLength();
     ipv6->setPayloadLen(p_len);
@@ -842,6 +861,8 @@ void CPacketIndication::_ProcessPacket(CPacketParser *parser,
     m_ether = (EthernetHeader *)packetBase;
     m_is_ipv6 = false;
     m_is_ipv6_converted =false;
+    m_tunnel_ip_offset = 0;
+    m_is_ipv6_tunnel = false;
 
     // IP
     switch (m_ether->getNextProtocol()) {
@@ -855,6 +876,10 @@ void CPacketIndication::_ProcessPacket(CPacketParser *parser,
         m_is_ipv6 = true;
         break;
     case EthernetHeader::Protocol::VLAN:
+        if (pkt->pkt_len < 18) {
+            m_cnt->m_ip_length_error++;
+            return;
+        }
         m_cnt->m_vlan++;
         switch (m_ether->getVlanProtocol()) {
         case EthernetHeader::Protocol::IP:
@@ -890,7 +915,15 @@ void CPacketIndication::_ProcessPacket(CPacketParser *parser,
 		break;
     }
     if (parser->m_ip_header_offset != 0) {
-		if (offset != 0) {
+        if (parser->m_ip_header_offset < 14 || parser->m_ip_header_offset >= pkt->pkt_len) {
+            m_cnt->m_ip_length_error++;
+            return;
+        }
+		if (offset != 0 && offset != parser->m_ip_header_offset) {
+            if (offset + (is_ipv6() ? IPv6Header::DefaultSize : IPHeader::DefaultSize) > parser->m_ip_header_offset) {
+                m_cnt->m_ip_length_error++;
+                return;
+            }
 			// Keep track of the tunnel IP header offset we found above
 			m_tunnel_ip_offset = offset;
 			m_is_ipv6_tunnel = m_is_ipv6;
@@ -915,11 +948,9 @@ void CPacketIndication::_ProcessPacket(CPacketParser *parser,
 		return; /* Non IP */
 	}
 
-    if (is_ipv6() == false) {
-        if( (offset+20) > (uint32_t)( m_packet->getTotalLen())   ){
-            m_cnt->m_ip_length_error++;
-            return;
-        }
+    if (offset + (is_ipv6() ? IPv6Header::DefaultSize : IPHeader::DefaultSize) > pkt->pkt_len) {
+        m_cnt->m_ip_length_error++;
+        return;
     }
 
     // For now, we can not mix ipv4 and ipv4 packets
@@ -1415,6 +1446,10 @@ enum CCapFileFlowInfo::load_cap_file_err CCapFileFlowInfo::is_valid_template_loa
 
         if (CGlobalInfo::is_learn_mode(CParserOption::LEARN_MODE_TCP) && (pkt_0_indication.getIpProto() == IPPROTO_TCP)) {
             is_tcp = true;
+            if (Size() < 2) {
+                fprintf(stderr, "Error: TCP learning requires a reply in the capture\n");
+                return kTCPLearnModeBadFlow;
+            }
             if (CGlobalInfo::is_learn_mode(CParserOption::LEARN_MODE_TCP_ACK)) {
                 if (Size() < 3) {
                     fprintf(stderr
@@ -1635,6 +1670,10 @@ enum CCapFileFlowInfo::load_cap_file_err CCapFileFlowInfo::load_cap_file(std::st
         printf(" ERROR file %s does not exist or not supported \n",(char *)cap_file.c_str());
         return kFileNotExist;
     }
+    if (!lp->is_ethernet()) {
+        fprintf(stderr, "Error: Expected Ethernet capture: %s\n", cap_file.c_str());
+        return kCapFileErr;
+    }
     bool is_plugin_enabled = (flow_info.m_plugin_id != 0);
     bool is_multi_flow_enabled = flow_info.m_multi_flow_was_set;
     bool is_custom_dirs = (flow_info.m_flows_dirs.size() > 0);
@@ -1655,9 +1694,18 @@ enum CCapFileFlowInfo::load_cap_file_err CCapFileFlowInfo::load_cap_file(std::st
     while ( true ) {
         /* read packet */
         if ( lp->ReadPacket(&raw_packet) ==false ){
+            if (lp->read_error()) {
+                fprintf(stderr, "Error: Invalid PCAP record %d in %s\n", cnt + 1, cap_file.c_str());
+                return kCapFileErr;
+            }
             break;
         }
         cnt++;
+        if (raw_packet.pkt_len < 14 || raw_packet.pkt_len >= MAX_PKT_SIZE ||
+            (lp->get_type() == LIBPCAP && raw_packet.pkt_len != raw_packet.actual_pkt_len)) {
+            fprintf(stderr, "Error: Invalid Ethernet frame length in %s at packet %d\n", cap_file.c_str(), cnt);
+            return kCapFileErr;
+        }
 
         if ( !time_was_set ){
             last_time=raw_packet.get_time();
@@ -1673,12 +1721,30 @@ enum CCapFileFlowInfo::load_cap_file_err CCapFileFlowInfo::load_cap_file(std::st
         if ( parser.ProcessPacket(&pkt_indication, &raw_packet) ){
 
             if ( pkt_indication.m_desc.IsValidPkt() ) {
+                if (pkt_indication.m_desc.IsUdp()) {
+                    // Some captures have trailing IP data beyond the UDP
+                    // datagram. Payload edits must stay inside the datagram.
+                    const unsigned length = pkt_indication.l4.m_udp->getLength();
+                    if (length < UDP_HEADER_LEN || length - UDP_HEADER_LEN > pkt_indication.m_payload_len) {
+                        fprintf(stderr, "Error: Invalid UDP length in %s at packet %d\n", cap_file.c_str(), cnt);
+                        return kCapFileErr;
+                    }
+                    pkt_indication.m_payload_len = length - UDP_HEADER_LEN;
+                }
                 pkt_indication.m_desc.SetPluginEnable(is_plugin_enabled);
                 pkt_indication.m_desc.SetPluginId(flow_info.m_plugin_id);
 
                 pkt_indication.m_desc.SetId(_id);
                 bool is_fif;
                 CFlow * lpflow=flow.process(pkt_indication.m_flow_key,is_fif);
+                // CPacketDescriptor stores five bits of sub-flow ID; the
+                // receive-check header uses only the low four bits.
+                const unsigned max_flows = get_is_rx_check_mode() ? 16 : 32;
+                if ((is_fif && m_total_flows >= max_flows) || lpflow->pkt_id >= 64999) {
+                    fprintf(stderr, "Error: STF flow or packet count exceeds descriptor capacity in %s at packet %d\n",
+                            cap_file.c_str(), cnt);
+                    return kCapFileErr;
+                }
                 m_total_bytes += (pkt_indication.m_packet->pkt_len+4); /* L2 include CRC*/
                 pkt_indication.m_cap_ipg = raw_packet.get_time();
 
@@ -1981,12 +2047,20 @@ void CCapFileFlowInfo::Delete(){
 void operator >> (const YAML::Node& node, CFlowYamlDpPkt & fi) {
     uint32_t val;
     node["pkt_id"]      >> val;
+    if (val > UINT8_MAX)
+        throw std::runtime_error("Invalid dyn_pyload pkt_id");
     fi.m_pkt_id =(uint8_t)val;
     node["pyld_offset"] >>  val;
+    if (val > UINT8_MAX)
+        throw std::runtime_error("Invalid dyn_pyload pyld_offset");
     fi.m_pyld_offset =(uint8_t)val;
     node["type"]        >>  val;
+    if (val > 1)
+        throw std::runtime_error("Invalid dyn_pyload type");
     fi.m_type =(uint8_t)val;
     node["len"]         >>  val;
+    if (!val || val > UINT8_MAX)
+        throw std::runtime_error("Invalid dyn_pyload len");
     fi.m_len =(uint8_t)val;
     node["mask"]        >>  val;
     fi.m_pkt_mask =val;
@@ -1999,8 +2073,12 @@ void operator >> (const YAML::Node& node, CVlanYamlInfo & fi) {
         node["enable"] >> tmp ;
         fi.m_enable=tmp;
         node["vlan0"] >>  tmp;
+        if (tmp > 4094)
+            throw std::runtime_error("Invalid STF vlan0");
         fi.m_vlan_per_port[0] = tmp;
         node["vlan1"] >>  tmp;
+        if (tmp > 4094)
+            throw std::runtime_error("Invalid STF vlan1");
         fi.m_vlan_per_port[1] = tmp;
     }
 }
@@ -2049,6 +2127,8 @@ void operator >> (const YAML::Node& node, CFlowYamlInfo & fi) {
    if ( node.FindValue("plugin_id") ){
        uint32_t plugin_val;
        node["plugin_id"] >> plugin_val;
+       if (plugin_val > mpDHCP_REQ_ACK)
+           throw std::runtime_error("Unknown STF plugin_id");
        fi.m_plugin_id=plugin_val;
    }else{
        fi.m_plugin_id=0;
@@ -2105,6 +2185,20 @@ void operator >> (const YAML::Node& node, CFlowYamlInfo & fi) {
         }
     }
 
+    if (node.FindValue("dyn_pyload")) {
+        const auto &program = node["dyn_pyload"];
+        if (fi.m_plugin_id || program.Type() != YAML::NodeType::Sequence ||
+            !program.size() || program.size() > MAX_PYLOAD_PKT_CHANGE)
+            throw std::runtime_error("Expected dyn_pyload rules without a separate plugin_id");
+        fi.m_dpPkt = std::make_shared<CFlowYamlDynamicPyloadPlugin>();
+        fi.m_plugin_id = mpDYN_PYLOAD;
+        for (unsigned i = 0; i < program.size(); ++i) {
+            CFlowYamlDpPkt rule;
+            program[i] >> rule;
+            fi.m_dpPkt->Add(rule);
+        }
+    }
+
     if ( fi.m_plugin_id ) {
         if ( fi.m_multi_flow_was_set ) {
             fprintf(stderr, " plugin_id and multi_flow_enabled are mutual exclusive\n");
@@ -2153,25 +2247,6 @@ void operator >> (const YAML::Node& node, CFlowYamlInfo & fi) {
    }
 
 
-    if ( node.FindValue("dyn_pyload") ){
-        const YAML::Node& dyn_pyload = node["dyn_pyload"];
-        for(unsigned i=0;i<dyn_pyload.size();i++) {
-            CFlowYamlDpPkt fd;
-            dyn_pyload[i] >> fd;
-            if ( fi.m_dpPkt == 0 ){
-                fi.m_dpPkt = new CFlowYamlDynamicPyloadPlugin();
-                if (fi.m_plugin_id == 0) {
-                    fi.m_plugin_id = mpDYN_PYLOAD;
-                }else{
-                    fprintf(stderr," plugin should be zero with dynamic pyload program");
-                    exit(-1);
-                }
-            }
-            fi.m_dpPkt->Add(fd);
-        }
-    }else{
-        fi.m_dpPkt=0;
-    }
 }
 
 
@@ -2209,6 +2284,8 @@ void operator >> (const YAML::Node& node, CFlowsYamlInfo & flows_info) {
                uint32_t fi;
                const YAML::Node & node =src_ipv6_info;
                node[i]  >> fi;
+               if (fi > UINT16_MAX)
+                   throw std::runtime_error("Invalid src_ipv6 word");
                flows_info.m_src_ipv6.push_back(fi);
            }
        }
@@ -2224,12 +2301,20 @@ void operator >> (const YAML::Node& node, CFlowsYamlInfo & flows_info) {
                uint32_t fi;
                const YAML::Node & node =dst_ipv6_info;
                node[i]  >> fi;
+               if (fi > UINT16_MAX)
+                   throw std::runtime_error("Invalid dst_ipv6 word");
                flows_info.m_dst_ipv6.push_back(fi);
            }
        }
    }else{
        flows_info.m_ipv6_set=false;
    }
+
+#ifdef __APPLE__
+   if ((node.FindValue("src_ipv6") || node.FindValue("dst_ipv6")) &&
+       (flows_info.m_src_ipv6.size() != 6 || flows_info.m_dst_ipv6.size() != 6))
+       throw std::runtime_error("STF src_ipv6 and dst_ipv6 must each contain six words");
+#endif
 
    if ( node.FindValue("cap_ipg") ) {
        node["cap_ipg"] >> flows_info.m_cap_mode;
@@ -2382,6 +2467,42 @@ example for YAML file
 */
 
 bool CFlowsYamlInfo::verify_correctness(uint32_t num_threads) {
+#ifdef __APPLE__
+    if (m_vec.empty() || !std::isfinite(m_duration_sec) || m_duration_sec <= 0) {
+        fprintf(stderr, "STF requires a positive duration and nonempty cap_info\n");
+        return false;
+    }
+    if (m_tuple_gen.m_client_pool.empty() || m_tuple_gen.m_server_pool.empty()) {
+        fprintf(stderr, "STF requires a generator with client and server pools\n");
+        return false;
+    }
+    if (!std::isfinite(m_cap_ipg_min) || m_cap_ipg_min < 0 ||
+        !std::isfinite(m_cap_overide_ipg) || m_cap_overide_ipg < 0) {
+        fprintf(stderr, "STF capture timing must be finite and nonnegative\n");
+        return false;
+    }
+    for (const auto &flow : m_vec) {
+        if (!flow.m_w || flow.m_w > UINT16_MAX) {
+            fprintf(stderr, "STF w must be between 1 and 65535\n");
+            return false;
+        }
+        if (CGlobalInfo::is_ipv6_enable() &&
+            (flow.m_plugin_id == mpDYN_PYLOAD || flow.m_plugin_id == mpDHCP_REQ_ACK)) {
+            fprintf(stderr, "STF dynamic payload and DHCP plugins require IPv4\n");
+            return false;
+        }
+        if (flow.m_plugin_id == mpDYN_PYLOAD && !flow.m_dpPkt) {
+            fprintf(stderr, "STF dynamic payload plugin requires dyn_pyload\n");
+            return false;
+        }
+        if (!std::isfinite(flow.m_k_cps * 1000) || flow.m_k_cps <= 0 ||
+            !std::isfinite(flow.m_ipg_sec) || flow.m_ipg_sec < 0 ||
+            !std::isfinite(flow.m_rtt_sec) || flow.m_rtt_sec < 0) {
+            fprintf(stderr, "STF requires positive cps and nonnegative ipg and rtt: %s\n", flow.m_name.c_str());
+            return false;
+        }
+    }
+#endif
     if ( m_tuple_gen_was_set ==false ){
         printf(" ERROR there must be a generator field in YAML , the old format is deprecated \n");
         printf(" This is not supported : \n");
@@ -2473,6 +2594,10 @@ int CFlowsYamlInfo::load_from_yaml_file(std::string file_name){
        YAML::Node doc;
 
        parser.GetNextDocument(doc);
+#ifdef __APPLE__
+       if (doc.size() != 1)
+           throw std::runtime_error("Expected one STF profile in the YAML list");
+#endif
        for(unsigned i=0;i<doc.size();i++) {
           doc[i] >> *this;
           break;
@@ -2484,7 +2609,11 @@ int CFlowsYamlInfo::load_from_yaml_file(std::string file_name){
     }
 
     /* update from user input */
+#ifdef __APPLE__
+    if (CGlobalInfo::m_options.m_duration > 0) {
+#else
     if (CGlobalInfo::m_options.m_duration > 0.1) {
+#endif
         m_duration_sec = CGlobalInfo::m_options.m_duration;
     }
     int i;
@@ -2623,10 +2752,6 @@ bool CFlowGeneratorRecPerThread::Create(CTupleGeneratorSmart  * global_gen,
 
 void CFlowGeneratorRecPerThread::Delete(){
     tuple_gen.Delete();
-    if ( m_info->m_dpPkt ) {
-        delete m_info->m_dpPkt;
-        m_info->m_dpPkt = 0;
-    }
     delete m_info;
 }
 
@@ -4220,6 +4345,14 @@ void CFlowGenListPerThread::handle_latency_pkt_msg(CGenNodeLatencyPktInfo * msg)
         uint8_t *p = rte_pktmbuf_mtod(m, uint8_t*);
         latency_header * h = (latency_header *)(p+msg->m_latency_offset);
         h->time_stamp = os_get_hr_tick_64();
+#ifdef __APPLE__
+        // The RX core calculated ICMP before handing the probe to this
+        // worker. The final transmit timestamp is part of the checksum.
+        if ((get_is_stateful() || get_op_mode() == OP_MODE_ASTF_BATCH) && CGlobalInfo::m_options.get_l_pkt_mode()) {
+            const uint16_t offset = msg->m_latency_offset - 8;
+            reinterpret_cast<ICMPHeader *>(p + offset)->updateCheckSum(m->pkt_len - offset);
+        }
+#endif
     }
 
 
@@ -4646,7 +4779,7 @@ int CFlowGenList::load_from_yaml(std::string file_name,
     uint8_t idx;
     m_yaml_info.load_from_yaml_file(file_name);
     if (m_yaml_info.verify_correctness(num_threads) ==false){
-        exit(0);
+        exit(EXIT_FAILURE);
     }
 
     /* move it to global info, better CPU D-cache  usage */
@@ -5388,7 +5521,7 @@ rte_mbuf_t * CPluginCallbackSimple::dhcp_plugin(uint8_t       plugin_id,
         node->set_initiator_start_from_server(true);
         node->set_dest_mac_broadcast(false);
         /* Set Client IP address in L7 DHCP payload */
-        dhcp_cmd.m_client_ip.v4 = PKT_NTOHL(node->m_src_ip);;
+        dhcp_cmd.m_client_ip.v4 = PKT_NTOHL(node->m_src_ip);
     } else {
         fprintf (stderr," Too many flows for this plugin.\n");
         exit(-1);
@@ -5399,7 +5532,8 @@ rte_mbuf_t * CPluginCallbackSimple::dhcp_plugin(uint8_t       plugin_id,
     dhcp_cmd.m_client_mac.set(CGlobalInfo::m_options.get_src_mac_addr(0)); 
     /* Override the last 4 bytes of the MAC address with the Client IP after changing the Endianness */
     uint8_t* mac_add_ptr = dhcp_cmd.m_client_mac.GetBuffer();
-    *(uint32_t*)(mac_add_ptr + 2) = PKT_NTOHL(node->m_src_ip);
+    const uint32_t client_ip = PKT_NTOHL(node->m_src_ip);
+    memcpy(mac_add_ptr + 2, &client_ip, sizeof(client_ip));
 
     dhcp_cmd.m_cmd     = VM_DHCP_PAYLOAD;
     eop_cmd.m_cmd      = VM_EOP;
@@ -5417,13 +5551,12 @@ rte_mbuf_t * CPluginCallbackSimple::dyn_pyload_plugin(uint8_t plugin_id,
                                                       CGenNode *     node,
                                                       CFlowPktInfo * pkt_info){
 
-    CMiniVMCmdBase * program[2];
-
-    CMiniVMDynPyload  dyn_cmd;
+    CMiniVMCmdBase *program[MAX_PYLOAD_PKT_CHANGE + 1];
+    CMiniVMDynPyload edits[MAX_PYLOAD_PKT_CHANGE];
     CMiniVMCmdBase    eop_cmd;
 
     CPacketDescriptor * lpd=&pkt_info->m_pkt_indication.m_desc;
-    CFlowYamlDynamicPyloadPlugin   *  lpt = node->m_template_info->m_dpPkt;
+    auto *lpt = node->m_template_info->m_dpPkt.get();
     assert(lpt);
     CFlowInfo flow_info;
     flow_info.vm_program=0;
@@ -5445,26 +5578,24 @@ rte_mbuf_t * CPluginCallbackSimple::dyn_pyload_plugin(uint8_t plugin_id,
         flow_info.is_init_ip_dir = (node->cur_pkt_ip_addr_dir() == CLIENT_SIDE?true:false);
         flow_info.is_init_port_dir = (node->cur_pkt_port_addr_dir() ==CLIENT_SIDE?true:false);
 
-        uint32_t pkt_num = lpd->getFlowPktNum();
-        if (pkt_num < 253) {
-            int i;
-            /* fast filter */
-            for (i=0; i<lpt->m_num; i++) {
-                if (lpt->m_pkt_ids[i] == pkt_num ) {
-                     //add a program here
-                    dyn_cmd.m_cmd     = VM_DYN_PYLOAD;
-                    dyn_cmd.m_ptr= &lpt->m_program[i];
-                    dyn_cmd.m_flags   = 0;
-                    dyn_cmd.m_add_pkt_len = INET_ADDRSTRLEN - 8;
-                    dyn_cmd.m_ip.v4=node->m_src_ip;
-
-                    eop_cmd.m_cmd = VM_EOP;
-                    program[0] = &dyn_cmd;
-                    program[1] = &eop_cmd;
-
-                    flow_info.vm_program = program;
-                }
-            }
+        // A profile can apply several edits to one packet, in YAML order.
+        const uint32_t pkt_num = lpd->getFlowPktNum();
+        unsigned count = 0;
+        for (unsigned i = 0; i < lpt->m_num; ++i) {
+            if (lpt->m_pkt_ids[i] != pkt_num)
+                continue;
+            auto &cmd = edits[count];
+            cmd.m_cmd = VM_DYN_PYLOAD;
+            cmd.m_ptr = &lpt->m_program[i];
+            cmd.m_flags = 0;
+            cmd.m_add_pkt_len = 0;
+            cmd.m_ip.v4 = node->m_src_ip;
+            program[count++] = &cmd;
+        }
+        if (count) {
+            eop_cmd.m_cmd = VM_EOP;
+            program[count] = &eop_cmd;
+            flow_info.vm_program = program;
         }
         // only for the first flow
      }else{
@@ -6183,31 +6314,22 @@ inline int cp_pkt_to_from(char *to,char *from,uint16_t from_offset,uint16_t to_o
 
 
 int CMiniVM::mini_vm_dyn_payload( CMiniVMDynPyload * cmd){
-    /* copy all the packet */
     CFlowYamlDpPkt * dyn=(CFlowYamlDpPkt *)cmd->m_ptr;
-    uint16_t l7_offset = m_pkt_info->m_pkt_indication.getFastPayloadOffset();
-    uint16_t len = m_pkt_info->m_packet->pkt_len - l7_offset ;
-    char * original_l7_ptr=m_pkt_info->m_packet->raw+l7_offset;
     char * p=m_pyload_mbuf_ptr;
-    /* copy payload */
-    memcpy(p,original_l7_ptr,len);
-    if ( ( dyn->m_pyld_offset+ (dyn->m_len*4)) < ( len-4) ){
-        // we can change the packet
-        int i;
-        uint32_t *l=(uint32_t *)(p+dyn->m_pyld_offset);
-        for (i=0; i<dyn->m_len; i++) {
-            if ( dyn->m_type==0 ) {
-                *l=(rand() & dyn->m_pkt_mask);
-            }else if (dyn->m_type==1){
-                *l=(PKT_NTOHL(cmd->m_ip.v4) & dyn->m_pkt_mask);
-            }
-            l++;
-        }
-
+    // Initialize the private copy once so later rules preserve earlier edits.
+    if (!m_new_pkt_size) {
+        const uint16_t offset = m_pkt_info->m_pkt_indication.getFastPayloadOffset();
+        m_new_pkt_size = m_pkt_info->m_packet->pkt_len;
+        memcpy(p, m_pkt_info->m_packet->raw + offset, m_new_pkt_size - offset);
     }
-
-    // Return packet size which hasn't changed
-    m_new_pkt_size = m_pkt_info->m_packet->pkt_len;
+    // Payload offsets need not be word aligned. The last word may end
+    // exactly at the end of the payload, before any frame padding.
+    if (dyn->m_pyld_offset + dyn->m_len * 4 <= m_pkt_info->m_pkt_indication.m_payload_len) {
+        for (unsigned i = 0; i < dyn->m_len; ++i) {
+            const uint32_t value = (dyn->m_type == 0 ? rand() : PKT_NTOHL(cmd->m_ip.v4)) & dyn->m_pkt_mask;
+            memcpy(p + dyn->m_pyld_offset + i * sizeof(value), &value, sizeof(value));
+        }
+    }
 
     return (0);
 }
@@ -6392,9 +6514,8 @@ int CMiniVM::mini_vm_dhcp_payload(CMiniVMDHCPPayload* cmd) {
 
     memcpy(m_pyload_mbuf_ptr, original_l7_ptr, cmd->get_client_ip_start_offset()); // Copy the first part of the payload (unchanged).
     char* p = m_pyload_mbuf_ptr + cmd->get_client_ip_start_offset(); // Pointer to the Client IP address that will be changed
-    int ipv4_size = cmd->get_client_ip_end_offset() - cmd->get_client_ip_start_offset();
-    *(uint32_t*)p = cmd->m_client_ip.v4; //Copy IPv4
-    p += ipv4_size;
+    memcpy(p, &cmd->m_client_ip.v4, sizeof(cmd->m_client_ip.v4));
+    p += sizeof(cmd->m_client_ip.v4);
     uint16_t offset_between_writes = cmd->get_offset_between_client_addresses();
     memcpy(p, original_l7_ptr + cmd->get_client_ip_end_offset(), offset_between_writes); // Copy the space inbetween the addresses to change.
     p += offset_between_writes;

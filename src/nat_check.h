@@ -36,6 +36,7 @@ limitations under the License.
 #define NAT_FLOW_ID_MASK_TCP_ACK 0x00ffffff
 #define NAT_FLOW_ID_MASK_IP_ID   0x000001ff
 
+#pragma pack(push, 1)
 class  CNatOption {
 public:
     enum {
@@ -122,6 +123,8 @@ private:
         uint32_t m_data_uint32[2];
     } u;
 };
+#pragma pack(pop)
+static_assert(sizeof(CNatOption) == CNatOption::noOPTION_LEN, "Unexpected NAT option size");
 
 struct CNatFlowInfo {
     uint32_t m_external_ip;
@@ -147,7 +150,7 @@ struct CGenNodeNatInfo : public CGenNodeMsgBase {
     //uint32_t      m_pad2;
     uint32_t      m_pad3;
     CNatFlowInfo  m_data[MAX_NAT_FLOW_INFO];
-#ifdef __PPC64__
+#if defined(__PPC64__) || RTE_CACHE_LINE_SIZE == 128
 #ifdef TREX_SIM
     uint64_t      m_pad4[8];
 #else
@@ -182,7 +185,7 @@ struct CGenNodeLatencyPktInfo : public CGenNodeMsgBase {
     struct rte_mbuf *m_pkt;
 
     uint32_t      m_pad4[MAX_PKT_MSG_INFO];
-#ifdef __PPC64__
+#if defined(__PPC64__) || RTE_CACHE_LINE_SIZE == 128
 #ifdef TREX_SIM
     uint64_t      m_pad5[8];
 #else

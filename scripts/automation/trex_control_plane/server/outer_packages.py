@@ -16,7 +16,7 @@ def _import_server_modules():
 
     march = os.uname()[4]
 
-    if march == 'aarch64':
+    if march in ('aarch64', 'arm64'):
         cpu_vendor = 'arm'
     elif march == 'x86_64' or march == 'i386' or march == 'i686':
         cpu_vendor = 'intel'
@@ -46,6 +46,8 @@ def _import_server_modules():
         raise Exception('Could not determine path of external_libs, try setting TREX_EXT_LIBS variable')
 
     for p in _ext_libs:
+        if sys.platform == 'darwin' and p['name'] in ('pyzmq-ctypes', 'pyyaml-3.11'):
+            continue
         special = []
         if p.get('py-dep'):
             special.append(python_ver)

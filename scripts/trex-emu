@@ -1,4 +1,8 @@
 #! /bin/bash
+if [[ $(uname -s) == Darwin ]]; then
+    here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+    exec "$here/../macos/build/trex-emu" "$@"
+fi
 INPUT_ARGS=${@//[]/-} # replace bizarre minuses with normal one
 EXTRA_INPUT_ARGS=""
 TREX_LOGS_DIR="/var/log/trex"

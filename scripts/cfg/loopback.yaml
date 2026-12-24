@@ -1,0 +1,10 @@
+# Two in-process ends of the same Thunderbolt loop; no PCI or cable.
+- version: 2
+  interfaces:
+    - "--vdev=net_thunderbolt0,dev=loop_trex,zero_copy=0"
+    - "--vdev=net_thunderbolt1,dev=loop_trex,zero_copy=0"
+  port_mtu: 1500
+  tx_desc: 512
+  port_info:
+    - dest_mac: "02:74:62:65:78:01"
+    - dest_mac: "02:74:62:65:78:00"

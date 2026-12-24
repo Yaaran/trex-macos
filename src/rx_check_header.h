@@ -52,6 +52,8 @@ limitations under the License.
 #define RX_CHECK_MAGIC  (((RX_CHECK_V6_SF_OPT_LEN & 0xff) << 8) | \
                                            RX_CHECK_V6_SF_OPT_TYPE)
 
+// The option follows Ethernet and IP headers at a byte offset such as 34.
+#pragma pack(push, 1)
 struct  CRx_check_header {
     // 24 bytes, watch alignment and keep this in 8 byte increments
     uint8_t m_option_type;
@@ -99,6 +101,8 @@ public:
 
     void dump(FILE *fd);
 };
+#pragma pack(pop)
+static_assert(sizeof(CRx_check_header) == 24, "Unexpected RX-check option size");
 
 #endif
 

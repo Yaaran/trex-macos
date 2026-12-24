@@ -32,7 +32,7 @@
 #include "trex_exception.h"
 #include "trex_rx_feature_api.h"
 #include "trex_rx_rpc_tunnel.h"
-#include "rte_atomic.h"
+#include <atomic>
 #include "trex_stack_rc.h"
 #include "trex_stack_counters.h"
 
@@ -389,9 +389,9 @@ protected:
     stack_result_map_t          m_results;
     CRpcTunnelCStackBase        m_rpc_tunnel;
     std::string                 m_rpc_commands;
-    uint32_t                    m_total_cmds;
-    rte_atomic32_t              m_exec_cmds;
-    rte_atomic32_t              m_exec_cmds_err;
+    std::atomic<uint32_t>       m_total_cmds{0};
+    std::atomic<uint32_t>       m_exec_cmds{0};
+    std::atomic<uint32_t>       m_exec_cmds_err{0};
     CRxCounters                 m_counters;
 
 };

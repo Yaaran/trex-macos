@@ -173,6 +173,15 @@ void  CRxCore::create_zmq()  {
     m_zmq_ctx = zmq_ctx_new();
     CParserOption * po =&CGlobalInfo::m_options;
 
+#ifdef __APPLE__
+    const std::string address = "tcp://127.0.0.1:";
+    if (!m_zmq_ctx ||
+        !create_zmq(m_zmq_rx_socket, address + std::to_string(po->m_ezmq_ch_port)) ||
+        !create_zmq(m_zmq_tx_socket, address + std::to_string(po->m_ezmq_ch_port + 1))) {
+        delete_zmq();
+        throw TrexException("Cannot open the local EMU packet channel");
+    }
+#else
     char buffer[100];
     if (m_ezmq_use_tcp) {
         sprintf(buffer,"tcp://*:%d",po->m_ezmq_ch_port);
@@ -189,6 +198,7 @@ void  CRxCore::create_zmq()  {
     }
 
     create_zmq(m_zmq_tx_socket,buffer);
+#endif
 
     m_zmq_wr.Create(m_zmq_rx_socket,&m_err_cntrs);
     m_zmq_rd.Create(m_zmq_tx_socket,this,&m_err_cntrs);
@@ -541,7 +551,18 @@ int CRxCore::process_all_pending_pkts(bool flush_rx) {
     }
     if (m_ex_zmq_enabled){
         if (m_zmq_wr.flush() ) {
+#ifdef __APPLE__
+            try {
+                restart_zmq();
+            } catch (const TrexException &e) {
+                fprintf(stderr, "TRex EMU restart failed: %s\n", e.what());
+                get_platform_api().mark_for_shutdown();
+                m_state = STATE_QUIT;
+                return total_pkts;
+            }
+#else
             restart_zmq();
+#endif
         }
         m_zmq_rd.pool_msg();
     }

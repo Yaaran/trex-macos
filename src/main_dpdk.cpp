@@ -19,6 +19,8 @@
   limitations under the License.
 */
 #include <assert.h>
+#include <cmath>
+#include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
 #include <pwd.h>
@@ -55,6 +57,7 @@
 #include <rte_version.h>
 #include <rte_ip.h>
 #include <rte_bus_pci.h>
+#include <atomic>
 
 #include "hot_section.h"
 #include "stt_cp.h"
@@ -66,11 +69,14 @@
 #include "common/basic_utils.h"
 #include "utl_sync_barrier.h"
 #include "trex_build_info.h"
+#include "trex_rss.h"
 #include "tunnels/tunnel_handler.h"
 
+#ifndef __APPLE__
 extern "C" {
 #include "dpdk/drivers/net/intel/ixgbe/base/ixgbe_type.h"
 }
+#endif
 
 #include "trex_messaging.h"
 #include "trex_rx_core.h"
@@ -87,7 +93,17 @@ extern "C" {
 #include "astf_batch/trex_astf_batch.h"
 
 #include "publisher/trex_publisher.h"
+#ifdef __APPLE__
+#include <deque>
+#include <sys/stat.h>
+#include "trex_version.h"
+#include "trex_darwin_device.h"
+#include "trex_darwin_ports.h"
+#include "trex_darwin_routes.h"
+#include "utl_mbuf.h"
+#else
 #include "../linux_dpdk/version.h"
+#endif
 
 #include "dpdk_funcs.h"
 #include "global_io_mode.h"
@@ -121,6 +137,9 @@ static inline int get_is_rx_thread_enabled() {
 
 #define MAX_DPDK_ARGS (30 + TREX_MAX_PORTS * 2)
 static CPlatformYamlInfo global_platform_cfg_info;
+#ifdef __APPLE__
+static DarwinPcapPorts darwin_pcap;
+#endif
 static int g_dpdk_args_num ;
 static char * g_dpdk_args[MAX_DPDK_ARGS];
 static char g_cores_str[MAX_CORES_LIST_STRLEN];
@@ -130,12 +149,20 @@ static char g_loglevel_str[20];
 static char g_master_id_str[10];
 static char g_image_postfix[10];
 static CPciPorts port_map;
+#ifdef __APPLE__
+static bool darwin_check_config;
+#endif
 
 #define TREX_NAME "_t-rex-64"
 
 CTRexExtendedDriverDb * CTRexExtendedDriverDb::m_ins;
 
 static inline int get_min_sample_rate(void){
+#ifdef __APPLE__
+    // The same RX core sees every STF packet regardless of sampling rate.
+    if (get_is_stateful())
+        return 1;
+#endif
     return ( get_ex_drv()->get_min_sample_rate());
 }
 
@@ -227,6 +254,9 @@ enum {
        OPT_DISABLE_IEEE_1588,
        OPT_LATENCY_DIAG,
        OPT_DEFER_START_QUEUES,
+#ifdef __APPLE__
+       OPT_CHECK_CONFIG,
+#endif
 
        /* no more pass this */
        OPT_MAX
@@ -246,6 +276,9 @@ static CSimpleOpt::SOption parser_options[] =
         { OPT_HELP,                   "-?",                SO_NONE    },
         { OPT_HELP,                   "-h",                SO_NONE    },
         { OPT_HELP,                   "--help",            SO_NONE    },
+#ifdef __APPLE__
+        { OPT_CHECK_CONFIG,           "--check-config",    SO_NONE    },
+#endif
         { OPT_UT,                     "--ut",              SO_NONE    },
         { OPT_MODE_BATCH,             "-f",                SO_REQ_SEP },
         { OPT_PROM,                   "--prom",            SO_NONE },
@@ -334,6 +367,70 @@ static CSimpleOpt::SOption parser_options[] =
 
 static int COLD_FUNC  usage() {
 
+#ifdef __APPLE__
+    printf(" TRex for macOS: interactive STL and ASTF, classic STF and ASTF batch\n\n");
+    printf(" Usage: ./t-rex-64 -i [--stl | --astf] [--software] -c 1 --cfg cfg/loopback.yaml\n");
+    printf(" Connect in a second terminal with ./trex-console\n\n");
+    printf(" STF:  ./t-rex-64 -f cap2/http_simple.yaml -d 30 -m 100 -c 3 --cfg cfg/loopback.yaml\n");
+    printf(" ASTF: ./t-rex-64 --astf -f astf/http_simple.py -d 30 -m 100 -c 3 --cfg cfg/loopback.yaml\n");
+    printf(" -f <profile>   Classic STF YAML with capture files; --astf selects Python or JSON instead\n");
+    printf(" -t name=value,...   Tune an ASTF Python profile\n");
+    printf(" -d <seconds>   Duration (STF: YAML duration, ASTF: 3600); --nc skips waiting for flows to close\n");
+    printf(" -m <factor>    Connection-rate multiplier (default 1); --ipv6 uses IPv6\n");
+    printf(" -pm <factor>   Scale the platform rate and reported totals\n");
+    printf(" --client-cfg <file>   Load client groups from YAML (--client_cfg is also accepted)\n");
+    printf(" --flip, -p, -e STF: vary flow directions or send a flow on one port (-e rewrites IPs)\n");
+    printf(" --active-flows <count>   Approximate target for concurrent STF flows\n");
+    printf(" -l <pps>       Latency probes per port; --learn enables IPv4 NAT learning in STF\n");
+    printf(" --learn-mode <0-3>   STF NAT: off, TCP ACK/IP ID, IP option, or simplified ACK/IP ID\n");
+    printf(" --learn-verify Verify learning without NAT\n");
+    printf(" --lm <hex>     Latency transmit port mask; --l-pkt-mode <0-3> selects SCTP or ICMP modes\n");
+    printf(" --lo           Send only latency probes (-f and -l); -k <seconds> warms up before measurement\n");
+    printf(" --hdrh         Report HDR latency histograms; --latency-diag counts STL duplicates\n");
+    printf(" --emu          Start local EMU with interactive STL or ASTF; --emu-zmq connects an external EMU process\n");
+    printf(" --scapy-server Start the local packet editor service with interactive TRex\n");
+    printf(" --bird-server  Start BIRD and PyBird with -i; plugins bird sync_routes enables TX steering\n");
+    printf(" -s             Batch debug mode: one data worker per pair (overrides YAML c)\n");
+    printf(" --astf-emul-debug  Trace ASTF application events\n");
+    printf(" --rt           Request SCHED_FIFO on RX and data workers\n");
+    printf(" --send-debug-pkt <n>  Send and dump ICMP/UDP/TCP (1/2/3), ARP (4), RSS (5), IPv6 (61/62/63)\n");
+    printf(" --checksum-offload  Require IPv4, UDP and TCP TX checksum support on all active ports\n");
+    printf(" --checksum-offload-disable  Software checksums (default); --tso-disable, --lro-disable\n");
+    printf(" --defer-start-queues  Start queues after the device when supported by the PMD\n");
+    printf(" --mlx5-so      Use the linked mlx5 driver; --mlx4-so, --mana-so, --ntacc-so, --bnxt-so use TREX_<NAME>_PMD\n");
+    printf(" --unbind-unused-ports  i40e compatibility; Darwin leaves unused ports alone\n");
+    printf(" --prefix <name>  Label this instance (DPDK memory is private on Darwin)\n");
+    printf(" --allow-coredump  Request core dumps for this process\n");
+    printf(" --no-scapy-server, --no-hw-flow-stat, --close-at-end, --disable-ieee-1588  Darwin defaults\n");
+    printf(" --no-ofed-check, --ignore-528-issue, --x710-reset-threshold, --vlan, --hops  Driver compatibility\n");
+    printf(" --pcap, --ut   Simulator format and unit tests; use bp-sim for --ut\n");
+    printf(" --rx-check <n> Sample one in n STF flows for receive verification\n");
+    printf(" --queue-drop   Drop unsent packets immediately when a TX queue is full\n");
+    printf(" --sleeps       Use scheduler sleeps; --no-watchdog disables the watchdog\n");
+    printf(" --astf-server-only | --astf-client-mask <hex>   Disable all or select specific client ports\n\n");
+    printf(" --stl          Stateless traffic (default)\n");
+    printf(" --astf         Advanced stateful TCP/UDP traffic; use -i for console control or -f for batch\n");
+    printf(" --software     Force software ASTF flow ownership (default: per-port RSS selection)\n");
+    printf(" --cfg <file>   Required YAML configuration. The loopback example uses no hardware.\n");
+    printf("     File port: --vdev=net_pcap0,rx_pcap=in.pcap,tx_pcap=out.pcap (TX truncates on startup)\n");
+    printf(" --dump-interfaces [PORT ...]  List macOS interfaces without opening them (via scripts/t-rex-64)\n");
+    printf(" -c <workers>   Workers per port pair (default 1); each needs an RX and TX queue per port\n");
+    printf(" --check-config Check ports, EAL arguments, STF captures and ASTF JSON offline; skip Python execution\n");
+    printf(" --limit-ports <n>   Use the first n ports (complete pairs)\n");
+    printf(" --mbuf-factor <factor>   Scale packet memory\n");
+    printf(" --prom         Enable promiscuous mode on dedicated ports\n");
+    printf(" --no-flow-control-change   Leave the device flow control settings alone\n");
+    printf(" -w <seconds>   Wait for links after initialization (default 1)\n");
+    printf(" --arp-refresh-period <seconds>   Gratuitous ARP interval (0 disables refresh)\n");
+    printf(" --limit-arp-request <count>   Gateway resolution attempts (0 means unlimited)\n");
+    printf(" -pubd          Disable the statistics publisher; --rpc-logfile <file> logs RPC traffic\n");
+    printf(" --iom <mode>   Server output: 0 silent, 1 normal, 2 short\n");
+    printf(" --no-key       Disable keyboard controls and leave the terminal unchanged\n");
+    printf(" --no-termio    Leave terminal settings unchanged\n");
+    printf(" -v <level>     Verbosity (0-7); 7 includes the first received STF frame per queue\n");
+    printf(" Starting the engine opens the configured ports. PCI is exclusive unless share_port=1 is configured.\n");
+    printf(" Control and statistics sockets listen on 127.0.0.1 only.\n");
+#else
     printf(" Usage: t-rex-64 [mode] <options>\n\n");
     printf(" mode is one of:\n");
     printf("   -f <file> : YAML file with traffic template configuration (Will run TRex in 'stateful' mode)\n");
@@ -440,6 +537,7 @@ static int COLD_FUNC  usage() {
     printf(" Examples: ");
     printf(" basic trex run for 20 sec and multiplier of 10 \n");
     printf("  t-rex-64 -f cap2/dns.yaml -m 10 -d 20 \n");
+#endif
     printf("\n\n");
     printf(" Copyright (c) 2015-2017 Cisco Systems, Inc.    \n");
     printf("                                                                  \n");
@@ -541,9 +639,26 @@ struct ParsingOptException : public std::exception {
                     m_opt_text(args.OptionText()) {}
 };
 
+#ifdef __APPLE__
+// In particular, never treat an abbreviation as consent to claim a port.
+// SimpleOpt splits --key=value in place, so require separate values on both passes.
+static constexpr int parser_flags = SO_O_EXACT | SO_O_PEDANTIC;
+
+static uint32_t darwin_uint(const CSimpleOpt &args, uint32_t maximum) {
+    const char *value = args.OptionArg();
+    char *end;
+    const auto n = strtoul(value, &end, 10);
+    if (*value < '0' || *value > '9' || *end || n > maximum)
+        parse_err(opt_to_str(args.OptionId()) + " must be an integer from 0 to " + std::to_string(maximum));
+    return n;
+}
+#else
+static constexpr int parser_flags = 0;
+#endif
+
 static OptHash
 args_first_pass(int argc, char *argv[], CParserOption* po) {
-    CSimpleOpt args(argc, argv, parser_options);
+    CSimpleOpt args(argc, argv, parser_options, parser_flags);
     OptHash args_set;
     
     /* clear */
@@ -556,6 +671,12 @@ args_first_pass(int argc, char *argv[], CParserOption* po) {
         if (args.LastError() != SO_SUCCESS) {
             throw ParsingOptException(args);
         }
+#ifdef __APPLE__
+        if (args_set[args.OptionId()] && (args.OptionId() == OPT_PLAT_CFG_FILE ||
+            args.OptionId() == OPT_MODE_BATCH || args.OptionId() == OPT_ASTF_TUNABLE ||
+            args.OptionId() == OPT_CLIENT_CFG_FILE))
+            parse_err("Specify " + opt_to_str(args.OptionId()) + " only once");
+#endif
         args_set[args.OptionId()] = true;
     }
     
@@ -563,6 +684,51 @@ args_first_pass(int argc, char *argv[], CParserOption* po) {
         usage();
         exit(0);
     }
+#ifdef __APPLE__
+    if (args.FileCount())
+        parse_err(std::string("Unexpected argument: ") + args.File(0));
+    // An implicit /etc/trex_cfg.yaml could claim a physical PCI interface.
+    if (!args_set[OPT_PLAT_CFG_FILE] || (!args_set[OPT_MODE_INTERACTIVE] && !args_set[OPT_MODE_BATCH]))
+        parse_err("macOS requires --cfg and either -i or [--astf] -f <profile>");
+    check_exclusive(args_set, {OPT_STL_MODE, OPT_MODE_BATCH});
+    check_exclusive(args_set, {OPT_ASTF_SERVR_ONLY, OPT_ASTF_CLIENT_MASK});
+    if (!(args_set[OPT_TCP_MODE] && args_set[OPT_MODE_BATCH]) &&
+        (args_set[OPT_ASTF_SERVR_ONLY] || args_set[OPT_ASTF_CLIENT_MASK] || args_set[OPT_ASTF_TUNABLE]))
+        parse_err("ASTF role and tunable options require --astf -f <profile>");
+    if ((args_set[OPT_LATENCY_PREVIEW] || args_set[OPT_ONLY_LATENCY]) &&
+        (!args_set[OPT_MODE_BATCH] || !args_set[OPT_LATENCY]))
+        parse_err("Latency-only (--lo) and latency warm-up (-k) require -f and -l");
+    if (args_set[OPT_ONLY_LATENCY] && args_set[OPT_RX_CHECK])
+        parse_err("--rx-check needs template traffic; remove --lo");
+    if (args_set[OPT_LATENCY_MASK] && !args_set[OPT_LATENCY])
+        parse_err("--lm requires -l");
+    if (!args_set[OPT_MODE_BATCH] || args_set[OPT_TCP_MODE]) {
+        for (int opt : {OPT_FLIP_CLIENT_SERVER, OPT_FLOW_FLIP_CLIENT_SERVER,
+                        OPT_FLOW_FLIP_CLIENT_SERVER_SIDE, OPT_ACTIVE_FLOW, OPT_RX_CHECK,
+                        OPT_LEARN, OPT_LEARN_MODE, OPT_LEARN_VERIFY}) {
+            if (args_set[opt])
+                parse_err(opt_to_str(opt) + " requires classic STF (-f without --astf)");
+        }
+    }
+    if (args_set[OPT_RX_CHECK_HOPS] && !args_set[OPT_RX_CHECK])
+        parse_err("--hops requires --rx-check");
+    check_exclusive(args_set, {OPT_EZMQ_CH, OPT_EZMQ_CH1});
+    check_exclusive(args_set, {OPT_SCAPY_SERVER, OPT_NO_SCAPY_SERVER});
+    if (args_set[OPT_SCAPY_SERVER] && !args_set[OPT_MODE_INTERACTIVE])
+        parse_err("--scapy-server requires interactive mode (-i)");
+    if (args_set[OPT_BIRD_SERVER] && !args_set[OPT_MODE_INTERACTIVE])
+        parse_err("--bird-server requires interactive mode (-i)");
+    if (args_set[OPT_EZMQ_TCP] && !args_set[OPT_EZMQ_CH] && !args_set[OPT_EZMQ_CH1])
+        parse_err("--emu-zmq-tcp requires --emu or --emu-zmq");
+    if ((args_set[OPT_EZMQ_CH] || args_set[OPT_EZMQ_CH1]) && !args_set[OPT_MODE_INTERACTIVE])
+        parse_err("EMU requires interactive mode (-i)");
+    check_exclusive(args_set, {OPT_CHECKSUM_OFFLOAD, OPT_CHECKSUM_OFFLOAD_DISABLE});
+    if (args_set[OPT_ASTF_EMUL_DEBUG] && !args_set[OPT_TCP_MODE])
+        parse_err("--astf-emul-debug requires --astf");
+    if (args_set[OPT_SEND_DEBUG_PKT] && (args_set[OPT_EZMQ_CH] || args_set[OPT_EZMQ_CH1] ||
+        args_set[OPT_SCAPY_SERVER] || args_set[OPT_BIRD_SERVER] || args_set[OPT_MODE_BATCH]))
+        parse_err("--send-debug-pkt requires -i without auxiliary services");
+#endif
     
     /* sanity */
     
@@ -642,7 +808,7 @@ COLD_FUNC static rte_mempool_t* get_rx_mem_pool(int socket_id) {
 
 
 COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
-    CSimpleOpt args(argc, argv, parser_options);
+    CSimpleOpt args(argc, argv, parser_options, parser_flags);
 
     CParserOption *po = &CGlobalInfo::m_options;
     CPlatformYamlInfo *cg = &global_platform_cfg_info;
@@ -701,11 +867,26 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 break;
             case OPT_ASTF_CLIENT_MASK:
                 po->m_astf_mode = CParserOption::OP_ASTF_MODE_CLIENT_MASK;
+#ifdef __APPLE__
+                {
+                    char *end;
+                    unsigned long mask = strtoul(args.OptionArg(), &end, 16);
+                    if (*end || !mask || mask > UINT32_MAX || (mask & 0xaaaaaaaaU))
+                        parse_err("--astf-client-mask requires a hex mask of even-numbered client ports");
+                    po->m_astf_client_mask = mask;
+                }
+#else
                 sscanf(args.OptionArg(),"%x", &po->m_astf_client_mask);
+#endif
                 break;
 
             case OPT_MODE_BATCH:
                 po->cfg_file = args.OptionArg();
+#ifdef __APPLE__
+                if (args_set[OPT_CHECK_CONFIG] && args_set[OPT_ASTF_TUNABLE] &&
+                    (po->cfg_file.size() < 3 || po->cfg_file.compare(po->cfg_file.size() - 3, 3, ".py")))
+                    parse_err("-t requires a Python ASTF profile");
+#endif
                 break;
 
             case OPT_PROM :
@@ -721,12 +902,21 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 break;
 
             case OPT_CLIENT_CFG_FILE :
+#ifdef __APPLE__
+                if (!*args.OptionArg())
+                    parse_err("--client-cfg requires a nonempty file name");
+#endif
                 po->client_cfg_file = args.OptionArg();
                 break;
 
             case OPT_PLAT_CFG_FILE :
                 po->platform_cfg_file = args.OptionArg();
                 break;
+#ifdef __APPLE__
+            case OPT_CHECK_CONFIG:
+                darwin_check_config = true;
+                break;
+#endif
 
             case OPT_SINGLE_CORE :
                 po->preview.setSingleCore(true);
@@ -765,6 +955,10 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 break;
 
             case OPT_LEARN_MODE :
+#ifdef __APPLE__
+                if (strlen(args.OptionArg()) != 1 || !strchr("0123", args.OptionArg()[0]))
+                    parse_err("--learn-mode must be 0, 1, 2 or 3");
+#endif
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 if (! po->is_valid_opt_val(tmp_data, CParserOption::LEARN_MODE_DISABLED, CParserOption::LEARN_MODE_MAX, "--learn-mode")) {
                     exit(-1);
@@ -781,6 +975,10 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 break;
 
             case OPT_L_PKT_MODE :
+#ifdef __APPLE__
+                if (strlen(args.OptionArg()) != 1 || !strchr("0123", args.OptionArg()[0]))
+                    parse_err("Invalid --l-pkt-mode");
+#endif
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 if (! po->is_valid_opt_val(tmp_data, 0, L_PKT_SUBMODE_0_SEQ, "--l-pkt-mode")) {
                     exit(-1);
@@ -795,17 +993,40 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 po->preview.set_disable_flow_control_setting(true);
                 break;
             case OPT_X710_RESET_THRESHOLD:
+#ifdef __APPLE__
+                po->set_x710_fdir_reset_threshold(darwin_uint(args, UINT32_MAX));
+#else
                 po->set_x710_fdir_reset_threshold(atoi(args.OptionArg()));
+#endif
                 break;
             case OPT_VLAN:
                 opt_vlan_was_set = true;
                 break;
-            case OPT_LIMT_NUM_OF_PORTS :
+            case OPT_LIMT_NUM_OF_PORTS : {
+#ifdef __APPLE__
+                char *end;
+                const long limit = strtol(args.OptionArg(), &end, 10);
+                if (*end || limit < 2 || limit > TREX_MAX_PORTS || limit % 2 ||
+                    (!first_time && limit > cg->m_if_list.size()))
+                    parse_err("--limit-ports must select complete pairs from interfaces");
+                po->m_expected_portd = limit;
+#else
                 po->m_expected_portd =atoi(args.OptionArg());
+#endif
                 break;
-            case  OPT_CORES  :
+            }
+            case OPT_CORES: {
+#ifdef __APPLE__
+                char *end;
+                const long workers = strtol(args.OptionArg(), &end, 10);
+                if (*end || workers < 1 || workers > UINT8_MAX)
+                    parse_err("Invalid worker count for -c");
+                po->preview.setCores(workers);
+#else
                 po->preview.setCores(atoi(args.OptionArg()));
+#endif
                 break;
+            }
             case OPT_FLIP_CLIENT_SERVER :
                 po->preview.setClientServerFlip(true);
                 break;
@@ -819,6 +1040,10 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 po->preview.setClientServerFlowFlipAddr(true);
                 break;
             case OPT_NODE_DUMP:
+#ifdef __APPLE__
+                if (strlen(args.OptionArg()) != 1 || !strchr("01234567", args.OptionArg()[0]))
+                    parse_err("-v must be between 0 and 7");
+#endif
                 a=atoi(args.OptionArg());
                 node_dump=1;
                 po->preview.setFileWrite(false);
@@ -837,6 +1062,26 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 }
                 set_op_mode(OP_MODE_DUMP_INTERFACES);
                 break;
+#ifdef __APPLE__
+            case OPT_RATE_MULT:
+            case OPT_DURATION:
+            case OPT_PLATFORM_FACTOR:
+            case OPT_MBUF_FACTOR: {
+                char *end;
+                const float factor = strtof(args.OptionArg(), &end);
+                if (*end || !std::isfinite(factor) || factor <= 0)
+                    parse_err(opt_to_str(args.OptionId()) + " must be a positive number");
+                if (args.OptionId() == OPT_DURATION)
+                    po->m_duration = factor;
+                else if (args.OptionId() == OPT_RATE_MULT)
+                    po->m_factor = factor;
+                else if (args.OptionId() == OPT_PLATFORM_FACTOR)
+                    po->m_platform_factor = factor;
+                else
+                    po->m_mbuf_factor = factor;
+                break;
+            }
+#else
             case OPT_MBUF_FACTOR:
                 sscanf(args.OptionArg(),"%f", &po->m_mbuf_factor);
                 break;
@@ -846,18 +1091,39 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
             case OPT_DURATION :
                 sscanf(args.OptionArg(),"%f", &po->m_duration);
                 break;
-            case OPT_PUB_DISABLE:
-                po->preview.set_zmq_publish_enable(false);
-                break;
             case OPT_PLATFORM_FACTOR:
                 sscanf(args.OptionArg(),"%f", &po->m_platform_factor);
                 break;
+#endif
+            case OPT_PUB_DISABLE:
+                po->preview.set_zmq_publish_enable(false);
+                break;
             case OPT_LATENCY :
                 latency_was_set=true;
+#ifdef __APPLE__
+                {
+                    char *end;
+                    const long rate = strtol(args.OptionArg(), &end, 10);
+                    if (*end || rate <= 0 || rate > UINT32_MAX)
+                        parse_err("-l requires a positive packet rate");
+                    po->m_latency_rate = rate;
+                }
+#else
                 sscanf(args.OptionArg(),"%d", &po->m_latency_rate);
+#endif
                 break;
             case OPT_LATENCY_MASK :
+#ifdef __APPLE__
+                {
+                    char *end;
+                    const auto mask = strtoul(args.OptionArg(), &end, 16);
+                    if (*end || !mask || mask > UINT32_MAX)
+                        parse_err("--lm requires a nonzero hexadecimal port mask");
+                    po->m_latency_mask = mask;
+                }
+#else
                 sscanf(args.OptionArg(),"%x", &po->m_latency_mask);
+#endif
                 break;
             case OPT_ONLY_LATENCY :
                 po->preview.setOnlyLatency(true);
@@ -872,28 +1138,71 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 po->preview.setCoreDumpEnable(true);
                 break;
             case  OPT_LATENCY_PREVIEW :
+#ifdef __APPLE__
+                {
+                    char *end;
+                    const long seconds = strtol(args.OptionArg(), &end, 10);
+                    if (*end || seconds <= 0 || seconds > UINT32_MAX)
+                        parse_err("-k requires a positive integer number of seconds");
+                    po->m_latency_prev = seconds;
+                }
+#else
                 sscanf(args.OptionArg(),"%d", &po->m_latency_prev);
+#endif
                 break;
             case  OPT_WAIT_BEFORE_TRAFFIC :
+#ifdef __APPLE__
+                po->m_wait_before_traffic = darwin_uint(args, INT32_MAX);
+#else
                 sscanf(args.OptionArg(),"%d", &po->m_wait_before_traffic);
+#endif
                 break;
             case OPT_PCAP:
                 po->preview.set_pcap_mode_enable(true);
                 break;
             case OPT_ACTIVE_FLOW:
+#ifdef __APPLE__
+                {
+                    // Preserve scientific notation without rounding large counts through float.
+                    char *end;
+                    const double flows = strtod(args.OptionArg(), &end);
+                    if (*end || !(flows >= 1 && flows <= UINT32_MAX) || flows != std::floor(flows))
+                        parse_err("--active-flows must be a positive integer up to 4294967295");
+                    po->m_active_flows = flows;
+                }
+#else
                 sscanf(args.OptionArg(),"%f", &tmp_double);
                 po->m_active_flows=(uint32_t)tmp_double;
+#endif
                 break;
             case OPT_RX_CHECK :
+#ifdef __APPLE__
+                {
+                    char *end;
+                    const long sample = strtol(args.OptionArg(), &end, 10);
+                    if (*end || sample <= 0 || sample > UINT16_MAX)
+                        parse_err("--rx-check requires a positive sampling interval up to 65535");
+                    tmp_data = sample;
+                }
+#else
                 sscanf(args.OptionArg(),"%d", &tmp_data);
+#endif
                 po->m_rx_check_sample=(uint16_t)tmp_data;
                 po->preview.set_rx_check_enable(true);
                 break;
             case OPT_RX_CHECK_HOPS :
+#ifdef __APPLE__
+                po->m_rx_check_hops = darwin_uint(args, UINT8_MAX);
+#else
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 po->m_rx_check_hops = (uint16_t)tmp_data;
+#endif
                 break;
             case OPT_IO_MODE :
+#ifdef __APPLE__
+                if (strlen(args.OptionArg()) != 1 || !strchr("012", args.OptionArg()[0]))
+                    parse_err("--iom must be 0, 1 or 2");
+#endif
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 po->m_io_mode=(uint16_t)tmp_data;
                 break;
@@ -904,6 +1213,10 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
 
             case OPT_PREFIX:
                 po->prefix = args.OptionArg();
+#ifdef __APPLE__
+                if (po->prefix.empty())
+                    parse_err("--prefix requires a nonempty name");
+#endif
                 break;
 
             case OPT_RPC_LOGFILE:
@@ -911,7 +1224,13 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 break;
 
             case OPT_SEND_DEBUG_PKT:
+#ifdef __APPLE__
+                tmp_data = darwin_uint(args, UINT8_MAX);
+                if (!(tmp_data >= 1 && tmp_data <= 5) && !(tmp_data >= 61 && tmp_data <= 63))
+                    parse_err("--send-debug-pkt supports 1-5 and 61-63 on macOS");
+#else
                 sscanf(args.OptionArg(),"%d", &tmp_data);
+#endif
                 po->m_debug_pkt_proto = (uint8_t)tmp_data;
                 break;
 
@@ -933,18 +1252,30 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                 po->preview.setCloseEnable(true);
                 break;
             case OPT_ARP_REF_PER:
+#ifdef __APPLE__
+                po->m_arp_ref_per = darwin_uint(args, UINT16_MAX);
+#else
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 po->m_arp_ref_per=(uint16_t)tmp_data;
+#endif
                 break;
             case OPT_LIMT_ARP_REQ:
+#ifdef __APPLE__
+                po->m_arp_req_limit = darwin_uint(args, UINT16_MAX);
+#else
                 sscanf(args.OptionArg(),"%d", &tmp_data);
                 po->m_arp_req_limit=(uint16_t)tmp_data;
+#endif
                 break;
             case OPT_NO_OFED_CHECK:
                 break;
             case OPT_NO_SCAPY_SERVER:
                 break;
             case OPT_UNBIND_UNUSED_PORTS:
+#ifdef __APPLE__
+                if (first_time)
+                    printf("--unbind-unused-ports applies to Linux i40e only; unused ports stay bound on macOS\n");
+#endif
                 break;
             case OPT_IGNORE_528_ISSUE:
                 break;
@@ -954,7 +1285,14 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
             case OPT_SCAPY_SERVER:
                 break;
             case OPT_BIRD_SERVER:
+#ifdef __APPLE__
+                // The launcher owns both services. Never request a Linux
+                // namespace from the legacy stack or silently skip startup.
+                if (!args_set[OPT_CHECK_CONFIG])
+                    parse_err("Use scripts/t-rex-64 to launch --bird-server on macOS");
+#else
                 po->m_is_bird_enabled = true;
+#endif
                 break;
             case OPT_EZMQ_CH:
                 po->m_ezmq_ch_enabled = true;
@@ -1010,11 +1348,22 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
                   "If you think it is important, please open a defect or write to TRex mailing list\n");
     }
 
+#ifdef __APPLE__
+    // Darwin always has an RX core. The queue mode is selected only after
+    // EAL startup, so it cannot be queried here when ARP refresh is off.
+    po->set_rx_enabled();
+    if (po->preview.getSingleCore()) {
+        if (args_set[OPT_CORES] && po->preview.getCores() != 1)
+            parse_err("-s requires one data worker per pair; omit -c or use -c 1");
+        po->preview.setCores(1);
+    }
+#else
     if (po->preview.get_is_rx_check_enable() ||  po->is_latency_enabled() || CGlobalInfo::is_learn_mode()
         || (CGlobalInfo::m_options.m_arp_ref_per != 0)
         || (!get_dpdk_mode()->is_hardware_filter_needed()) ) {
         po->set_rx_enabled();
     }
+#endif
 
     if ( node_dump ){
         po->preview.setVMode(a);
@@ -1025,7 +1374,16 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
     }
 
     /* if we have a platform factor we need to divided by it so we can still work with normalized yaml profile  */
+#ifdef __APPLE__
+    // CLI options are parsed twice. Normalize just once, even without -m.
+    if (!first_time) {
+        po->m_factor /= po->m_platform_factor;
+        if (!std::isfinite(po->m_factor))
+            parse_err("Rate multiplier divided by platform factor is out of range");
+    }
+#else
     po->m_factor = po->m_factor/po->m_platform_factor;
+#endif
 
     if (po->m_factor==0.0) {
         parse_err(" you must provide a non zero multiplier -m 0 is not valid \n");
@@ -1035,11 +1393,30 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
     if ( first_time ){
 
         /* only first time read the configuration file */
+#ifdef __APPLE__
+        if (po->platform_cfg_file.empty())
+            parse_err("--cfg requires a nonempty file name");
+#endif
         if ( po->platform_cfg_file.length() >0  ) {
             if ( node_dump ){
                 printf("Using configuration file %s \n",po->platform_cfg_file.c_str());
             }
             cg->load_from_yaml_file(po->platform_cfg_file);
+#ifdef __APPLE__
+            if (cg->m_if_list.empty() || cg->m_if_list.size() % 2)
+                parse_err("Specify complete pairs in interfaces; use 'dummy' for an unused peer");
+            if (cg->m_port_limit_exist && (cg->m_port_limit < 2 || cg->m_port_limit % 2 ||
+                                            cg->m_port_limit > cg->m_if_list.size()))
+                parse_err("port_limit must select complete pairs from interfaces");
+            // Validate before the YAML count is narrowed to the 8-bit preview field.
+            if (args_set[OPT_CORES] || po->preview.getSingleCore())
+                cg->m_thread_per_dual_if = po->preview.getCores();
+            if (!cg->m_thread_per_dual_if || cg->m_thread_per_dual_if > UINT8_MAX)
+                parse_err("Invalid worker count for YAML c");
+            if (cg->m_zmq_rpc_port == 0 || (cg->m_enable_zmq_pub &&
+                (cg->m_zmq_pub_port == 0 || cg->m_zmq_pub_port == cg->m_zmq_rpc_port)))
+                parse_err("Use distinct, nonzero ports for zmq_rpc_port and zmq_pub_port");
+#endif
             if ( node_dump ){
                 cg->Dump(stdout);
             }
@@ -1067,7 +1444,12 @@ COLD_FUNC static int parse_options(int argc, char *argv[], bool first_time ) {
         }
 
     } else {
-        if ( !po->m_duration ) {
+        // On Darwin an omitted STF duration is supplied by the YAML profile.
+        if (!po->m_duration
+#ifdef __APPLE__
+            && !get_is_stateful()
+#endif
+        ) {
             po->m_duration = 3600.0;
         }
         if ( global_platform_cfg_info.m_tw.m_info_exist ){
@@ -1109,6 +1491,10 @@ static int parse_options_wrapper(int argc, char *argv[], bool first_time ) {
             printf("Error: option %s is not recognized.\n\n", e.m_opt_text);
         } else if (e.m_err_code == SO_ARG_MISSING) {
             printf("Error: option %s is expected to have argument.\n\n", e.m_opt_text);
+        } else if (e.m_err_code == SO_ARG_INVALID_TYPE) {
+            printf("Error: pass the value of %s as a separate argument.\n\n", e.m_opt_text);
+        } else {
+            printf("Error: invalid argument for %s.\n\n", e.m_opt_text);
         }
         free_args_copy(argc, argv_copy);
         usage();
@@ -1194,6 +1580,11 @@ COLD_FUNC void CPhyEthIgnoreStats::dump(FILE *fd) {
 
 // Clear the RX queue of an interface, dropping all packets
 void CPhyEthIF::flush_rx_queue(void){
+#ifdef __APPLE__
+    // The first packets of a PCAP file are input, even during link startup.
+    if (darwin_pcap.reads_file(m_tvpid))
+        return;
+#endif
 
     rte_mbuf_t * rx_pkts[32];
     int j=0;
@@ -1228,7 +1619,9 @@ void CPhyEthIF::dev_flush(void){
 }
 
 COLD_FUNC void CPhyEthIF::dump_stats_extended(FILE *fd){
-
+#ifdef __APPLE__
+    fprintf(fd, "Use port xstats for extended counters.\n");
+#else
     cnt_name_t reg[]={
         MY_REG(IXGBE_GPTC), /* total packet */
         MY_REG(IXGBE_GOTCL), /* total bytes */
@@ -1274,21 +1667,86 @@ COLD_FUNC void CPhyEthIF::dump_stats_extended(FILE *fd){
             fprintf (fd," %s  : %d \n",lp->name,c);
         }
     }
+#endif
 }
+
+// On Darwin another port may already be running. Let the setup handler
+// stop it before EAL asks its bus driver to close the device.
+[[noreturn]] static void port_setup_error(const std::string &message) {
+#ifdef __APPLE__
+    throw TrexException(message);
+#else
+    rte_exit(EXIT_FAILURE, "%s\n", message.c_str());
+#endif
+}
+
+#ifdef __APPLE__
+// PCIPass signals bus removal. The mlx5 PMD delivers DevX removal as an
+// ethdev interrupt instead. Both invalidate the queues for this process.
+static trex_removal_hooks darwin_terminal = {utl_termio_reset};
+
+static void *darwin_removal_arg() {
+    return CGlobalInfo::m_options.preview.get_is_termio_disabled() ? nullptr : &darwin_terminal;
+}
+
+static int darwin_port_event(uint16_t, rte_eth_event_type event, void *arg, void *) {
+    if (event == RTE_ETH_EVENT_INTR_RMV)
+        trex_device_event(nullptr, RTE_DEV_EVENT_REMOVE, arg);
+    return 0;
+}
+
+// Before intr_conf.rmv takes effect, mlx5 can record removal without
+// delivering an interrupt. Check that state even if configure failed.
+static void darwin_check_removal(uint16_t port) {
+    if (rte_eth_dev_is_removed(port))
+        trex_device_event(nullptr, RTE_DEV_EVENT_REMOVE, darwin_removal_arg());
+}
+#endif
 
 COLD_FUNC void CPhyEthIF::configure(uint16_t nb_rx_queue,
                           uint16_t nb_tx_queue,
                           const struct rte_eth_conf *eth_conf){
     int ret;
+#ifdef __APPLE__
+    if (shared()) {
+        rte_flow_error error = {};
+        if (rte_flow_isolate(m_repid, 1, &error))
+            port_setup_error("Port " + std::to_string(m_tvpid) + ": cannot isolate shared RX: " +
+                             (error.message ? error.message : "unsupported"));
+    }
+#endif
     ret = rte_eth_dev_configure(m_repid,
                                 nb_rx_queue,
                                 nb_tx_queue,
                                 eth_conf);
 
+#ifdef __APPLE__
+    if (!shared() && get_mode()->is_astf_best_effort_mode() &&
+        eth_conf->rxmode.mq_mode == RTE_ETH_MQ_RX_RSS && (ret == -EINVAL || ret == -ENOTSUP)) {
+        auto fallback = *eth_conf;
+        auto &rss = fallback.rx_adv_conf.rss_conf;
+        if (m_astf_rss.key) {
+            fprintf(stderr, "Port %u: ASTF RSS rejected (%d); retrying with default RSS\n", m_tvpid, ret);
+            m_astf_rss = {};
+            rss.rss_key = nullptr;
+            rss.rss_key_len = 0;
+            rss.algorithm = RTE_ETH_HASH_FUNCTION_DEFAULT;
+            ret = rte_eth_dev_configure(m_repid, nb_rx_queue, nb_tx_queue, &fallback);
+        }
+        if (ret == -EINVAL || ret == -ENOTSUP) {
+            fprintf(stderr, "Port %u: default RSS rejected (%d); retrying without RSS\n", m_tvpid, ret);
+            fallback.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
+            rss = {};
+            ret = rte_eth_dev_configure(m_repid, nb_rx_queue, nb_tx_queue, &fallback);
+        }
+    }
+#endif
     if (ret < 0)
-        rte_exit(EXIT_FAILURE, "Cannot configure device: "
-                 "err=%d, port=%u\n",
-                 ret, m_repid);
+        port_setup_error("Cannot configure device: err=" + std::to_string(ret) +
+                         ", port=" + std::to_string(m_repid));
+#ifdef __APPLE__
+    m_tx_stats.configure(nb_tx_queue);
+#endif
 
     /* get device info */
     const struct rte_eth_dev_info *m_dev_info = m_port_attr->get_dev_info();
@@ -1296,14 +1754,12 @@ COLD_FUNC void CPhyEthIF::configure(uint16_t nb_rx_queue,
     if (CGlobalInfo::m_options.preview.getChecksumOffloadEnable()) {
         /* check if the device supports TCP and UDP checksum offloading */
         if ((m_dev_info->tx_offload_capa & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) == 0) {
-            rte_exit(EXIT_FAILURE, "Device does not support UDP checksum offload: "
-                     "port=%u\n",
-                     m_repid);
+            port_setup_error("Device does not support UDP checksum offload: port=" +
+                             std::to_string(m_repid));
         }
         if ((m_dev_info->tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) == 0) {
-            rte_exit(EXIT_FAILURE, "Device does not support TCP checksum offload: "
-                     "port=%u\n",
-                     m_repid);
+            port_setup_error("Device does not support TCP checksum offload: port=" +
+                             std::to_string(m_repid));
         }
     }
 }
@@ -1339,13 +1795,28 @@ COLD_FUNC void CPhyEthIF::rx_queue_setup(uint16_t rx_queue_id,
                                         const struct rte_eth_rxconf *rx_conf,
                                         struct rte_mempool *mb_pool) {
 
+#ifdef __APPLE__
+  // igc returns descriptors only after consuming more than rx_free_thresh.
+  // Keep even the smallest supported ring replenished.
+  auto local = *rx_conf;
+  local.rx_free_thresh = std::min<uint16_t>(local.rx_free_thresh, nb_rx_desc / 2);
+  local.rx_deferred_start = m_defer_rx;
+  rx_conf = &local;
+#endif
   int ret = rte_eth_rx_queue_setup(m_repid, rx_queue_id, nb_rx_desc, socket_id,
                                    rx_conf, mb_pool);
+#ifdef __APPLE__
+  // Ethdev checks for a queue start callback at setup. Queue info is
+  // separately optional, so remember the accepted setting per direction.
+  if (ret == -ENOTSUP && m_defer_rx && !rx_queue_id) {
+      printf("Port %u: deferred RX start unsupported; starting with device\n", m_tvpid);
+      local.rx_deferred_start = m_defer_rx = false;
+      ret = rte_eth_rx_queue_setup(m_repid, rx_queue_id, nb_rx_desc, socket_id, &local, mb_pool);
+  }
+#endif
   if (ret < 0)
-    rte_exit(EXIT_FAILURE,
-             "rte_eth_rx_queue_setup: "
-             "err=%d, port=%u\n",
-             ret, m_repid);
+    port_setup_error("rte_eth_rx_queue_setup: err=" + std::to_string(ret) +
+                     ", port=" + std::to_string(m_repid) + " queue=" + std::to_string(rx_queue_id));
 
 }
 
@@ -1354,23 +1825,61 @@ COLD_FUNC void CPhyEthIF::tx_queue_setup(uint16_t tx_queue_id,
                                unsigned int socket_id,
                                const struct rte_eth_txconf *tx_conf){
 
+#ifdef __APPLE__
+    auto local = *tx_conf;
+    local.tx_deferred_start = m_defer_tx;
+    tx_conf = &local;
+#endif
     int ret = rte_eth_tx_queue_setup( m_repid,
                                       tx_queue_id,
                                       nb_tx_desc,
                                       socket_id,
                                       tx_conf);
+#ifdef __APPLE__
+    if (ret == -ENOTSUP && m_defer_tx && !tx_queue_id) {
+        printf("Port %u: deferred TX start unsupported; starting with device\n", m_tvpid);
+        local.tx_deferred_start = m_defer_tx = false;
+        ret = rte_eth_tx_queue_setup(m_repid, tx_queue_id, nb_tx_desc, socket_id, &local);
+    }
+#endif
     if (ret < 0)
-        rte_exit(EXIT_FAILURE, "rte_eth_tx_queue_setup: "
-                 "err=%d, port=%u queue=%u\n",
-                 ret, m_repid, tx_queue_id);
+        port_setup_error("rte_eth_tx_queue_setup: err=" + std::to_string(ret) +
+                         ", port=" + std::to_string(m_repid) + " queue=" + std::to_string(tx_queue_id));
 
 }
 
-COLD_FUNC void CPhyEthIF::stop(){
+COLD_FUNC bool CPhyEthIF::stop(){
+    bool ok = true;
     if (CGlobalInfo::m_options.preview.getCloseEnable()) {
-        rte_eth_dev_stop(m_repid);
-        rte_eth_dev_close(m_repid);
+#ifdef __APPLE__
+        if (m_watch_removal)
+            darwin_check_removal(m_repid);
+        if (m_started)
+            ok = darwin_pcap.check_stats(m_tvpid, m_repid);
+        if (m_shared_flow) {
+            rte_flow_error error = {};
+            if (rte_flow_destroy(m_repid, m_shared_flow, &error)) {
+                fprintf(stderr, "Port %u: cannot remove isolated flow: %s\n", m_tvpid,
+                        error.message ? error.message : "unknown flow error");
+                ok = false;
+            } else {
+                printf("Port %u: isolated flow removed\n", m_tvpid);
+            }
+            m_shared_flow = nullptr;
+        }
+#endif
+        int rc = rte_eth_dev_stop(m_repid);
+        if (rc) {
+            fprintf(stderr, "Port %u: device stop failed (%d)\n", m_tvpid, rc);
+            ok = false;
+        }
+        rc = rte_eth_dev_close(m_repid);
+        if (rc) {
+            fprintf(stderr, "Port %u: device close failed (%d)\n", m_tvpid, rc);
+            ok = false;
+        }
     }
+    return ok;
 }
 
 #define DEV_OFFLOAD_CAPA    (RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM)
@@ -1379,13 +1888,15 @@ COLD_FUNC void CPhyEthIF::start(){
 
     const struct rte_eth_dev_info *m_dev_info = m_port_attr->get_dev_info();
 
-    if ((m_dev_info->tx_offload_capa & DEV_OFFLOAD_CAPA) != DEV_OFFLOAD_CAPA ){
-        m_dev_tx_offload_needed = RTE_ETH_TX_OFFLOAD_VLAN_INSERT; /* make everyting by software, deriver do not report the right capability e.g. vxnet3 does not support TCP/UDP  */
-    }else{
-        m_dev_tx_offload_needed = 0;
-    }
+    // ASTF supplies pseudo-header checksums even in software mode. Complete
+    // them here if the port cannot offload checksums or offload is disabled.
+    m_sw_tx_checksum = CGlobalInfo::m_options.preview.getChecksumOffloadDisable() ||
+                       (m_dev_info->tx_offload_capa & DEV_OFFLOAD_CAPA) != DEV_OFFLOAD_CAPA;
 
-    get_ex_drv()->clear_extended_stats(this);
+#ifdef __APPLE__
+    if (!shared())
+#endif
+        get_ex_drv()->clear_extended_stats(this);
 
     int ret;
 
@@ -1398,18 +1909,19 @@ COLD_FUNC void CPhyEthIF::start(){
     for (i=0;i<10; i++ ) {
         ret = rte_eth_dev_start(m_repid);
         if (ret==0) {
+#ifdef __APPLE__
+            m_started = true;
+#endif
             if ( !(CGlobalInfo::m_options.preview.getLatencyIEEE1588Disable())) {
                 struct timespec tp;
                 ret = rte_eth_timesync_enable(m_repid);
                 if (ret == 0 ) {
                     clock_gettime(CLOCK_REALTIME, &tp);
                     ret = rte_eth_timesync_write_time(m_repid, &tp);
-                    if (ret == 0) {
-                    } else {
-                        printf("TIMESYNC Write FAILED \n",m_repid);
-                    }
+                    if (ret != 0)
+                        printf("TIMESYNC write failed on port %u\n", m_repid);
                 } else {
-                    printf("TIMESYNC ENABLE FAILED \n",m_repid);
+                    printf("TIMESYNC enable failed on port %u\n", m_repid);
                 }
             }
             return;
@@ -1417,9 +1929,8 @@ COLD_FUNC void CPhyEthIF::start(){
         delay(1000);
     }
     if (ret < 0)
-        rte_exit(EXIT_FAILURE, "rte_eth_dev_start: "
-                 "err=%d, port=%u\n",
-                 ret, m_repid);
+        port_setup_error("rte_eth_dev_start: err=" + std::to_string(ret) +
+                         ", port=" + std::to_string(m_repid));
 
 }
 
@@ -1441,12 +1952,9 @@ COLD_FUNC void CPhyEthIF::disable_flow_control() {
     delay(1000);
   }
   if (ret < 0)
-    rte_exit(EXIT_FAILURE,
-             "rte_eth_dev_flow_ctrl_set: "
-             "err=%d, port=%u\n probably link is down. Please check your link "
-             "activity, or skip flow-control disabling, using: "
-             "--no-flow-control-change option\n",
-             ret, m_repid);
+    port_setup_error("rte_eth_dev_flow_ctrl_set: err=" + std::to_string(ret) +
+                     ", port=" + std::to_string(m_repid) +
+                     "\nCheck the link or use --no-flow-control-change.");
 }
 
 COLD_FUNC int DpdkTRexPortAttr::add_mac(char * mac){
@@ -1458,8 +1966,12 @@ COLD_FUNC int DpdkTRexPortAttr::add_mac(char * mac){
 
     if ( get_ex_drv()->hardware_support_mac_change() ) {
         if ( rte_eth_dev_mac_addr_add(m_repid, &mac_addr,0) != 0) {
+#ifdef __APPLE__
+            port_setup_error("Failed setting MAC for port " + std::to_string(m_repid));
+#else
             printf("Failed setting MAC for port %d \n", (int)m_repid);
             exit(-1);
+#endif
         }
     }
 
@@ -1470,6 +1982,7 @@ int CPhyEthIF::dump_fdir_global_stats(FILE *fd) {
     return get_ex_drv()->dump_fdir_global_stats(this, fd);
 }
 
+#ifndef __APPLE__
 void dump_hw_state(FILE *fd,struct ixgbe_hw_stats *hs ){
 
 #define DP_A1(f) if (hs->f) fprintf(fd," %-40s : %llu \n",#f, (unsigned long long)hs->f)
@@ -1556,16 +2069,22 @@ void dump_hw_state(FILE *fd,struct ixgbe_hw_stats *hs ){
     DP_A1(o2bgptc);
     DP_A1(o2bspc);
 }
+#endif
 
 COLD_FUNC void CPhyEthIF::set_ignore_stats_base(CPreTestStats &pre_stats) {
-    CPlatformYamlInfo *cg=&global_platform_cfg_info;
     // reading m_stats, so drivers saving prev in m_stats will be updated.
     // Actually, we want m_stats to be cleared
     
+#ifdef __APPLE__
+    // Never reset the baseline using an earlier sample.
+    if (!refresh_stats(true))
+        return;
+#else
     /* block until this succeeds */
     while (!get_extended_stats()) {
         delay(10);
     }
+#endif
     
     m_ignore_stats.ipackets = m_stats.ipackets;
     m_ignore_stats.ibytes = m_stats.ibytes;
@@ -1583,16 +2102,24 @@ COLD_FUNC void CPhyEthIF::set_ignore_stats_base(CPreTestStats &pre_stats) {
         fprintf(stdout, "Pre test statistics for port %d\n", m_tvpid);
         m_ignore_stats.dump(stdout);
     }
+#ifndef __APPLE__
+    // Darwin already sets the requested MTU in rte_eth_dev_configure().
+    CPlatformYamlInfo *cg=&global_platform_cfg_info;
     if (cg->m_port_mtu) {
         int rc;
         rc = rte_eth_dev_set_mtu(m_repid, cg->m_port_mtu);
         fprintf(stdout, "Set MTU %u for port %d rc=%u\n", cg->m_port_mtu, m_repid, rc);
     }
+#endif
 }
 
 COLD_FUNC void CPhyEthIF::dump_stats(FILE *fd){
 
     update_counters();
+#ifdef __APPLE__
+    if (!stats_valid())
+        return;
+#endif
 
     fprintf(fd,"port : %d \n",(int)m_tvpid);
     fprintf(fd,"------------\n");
@@ -1603,7 +2130,10 @@ COLD_FUNC void CPhyEthIF::dump_stats(FILE *fd){
 }
 
 COLD_FUNC void CPhyEthIF::stats_clear(){
-    rte_eth_stats_reset(m_repid);
+#ifdef __APPLE__
+    if (!shared())
+#endif
+        rte_eth_stats_reset(m_repid);
     m_stats.Clear();
 }
 
@@ -1698,6 +2228,7 @@ public:
 
 protected:
 
+    virtual bool wait_for_tx(unsigned retries);
     int send_burst(CCorePerPort * lp_port,
                    uint16_t len,
                    CVirtualIFPerSideStats  * lp_stats);
@@ -1797,6 +2328,11 @@ public:
 
 class CCoreEthIFTcp : public CCoreEthIFStateless {
 public:
+#ifdef __APPLE__
+    void free_pending_rx();
+    uint64_t m_rx_packets[CS_NUM] = {};
+#endif
+
     CCoreEthIFTcp() {
         m_rx_queue_id[CLIENT_SIDE]=0xffff;
         m_rx_queue_id[SERVER_SIDE]=0xffff;
@@ -1851,6 +2387,10 @@ public:
     uint16_t             m_rx_queue_id[CS_NUM];
 
 private:
+#ifdef __APPLE__
+    bool wait_for_tx(unsigned retries) override;
+    std::deque<rte_mbuf *> m_pending_rx[CS_NUM];
+#endif
     CTunnelTxRxCallback *m_tunnel_callback;
     CTunnelHandler      *m_tunnel_handler;
     uint8_t             m_tunnel_port;
@@ -1961,6 +2501,73 @@ COLD_FUNC void CCoreEthIF::DumpIfStats(FILE *fd){
     }
 }
 
+inline bool CCoreEthIF::wait_for_tx(unsigned retries) {
+#ifdef __APPLE__
+    // STF has a separate RX core. Bound retries if its peer goes away.
+    if (get_is_stateful()) {
+        if (retries >= 1024)
+            return false;
+        rte_delay_us(1);
+        return true;
+    }
+    // A full Thunderbolt queue needs its peer to drain RX. In MULTI_QUE
+    // the same worker owns both directions, including the other end of a
+    // local loop. Poll one burst per side before retrying the pending TX.
+    if (get_dpdk_mode()->dp_rx_queues()) {
+        rte_mbuf *rx[64];
+        bool received = false;
+        for (pkt_dir_t dir = CLIENT_SIDE; dir < CS_NUM; ++dir) {
+            const uint16_t count = rx_burst(dir, rx, 64);
+            for (uint16_t i = 0; i < count; ++i)
+                m_dp_core->rx_handle_packet(dir, rx[i], false, m_ports[dir].m_port->get_tvpid());
+            received |= count != 0;
+        }
+        if (received)
+            return true;
+    }
+#endif
+    rte_delay_us(1);
+    return true;
+}
+
+#ifdef __APPLE__
+// ASTF workers own RX even with one queue. Replenish Thunderbolt credits
+// while TX is blocked, but let the normal ASTF polling loop process these
+// packets in order. Running the TCP stack here could recursively transmit
+// into the very burst we are retrying.
+bool CCoreEthIFTcp::wait_for_tx(unsigned retries) {
+    // A disconnected peer must not hold up the scheduler and its watchdog.
+    constexpr unsigned max_retries = 1024;
+    if (retries >= max_retries)
+        return false;
+    bool received = false;
+    for (pkt_dir_t dir = CLIENT_SIDE; dir < CS_NUM; ++dir) {
+        auto &pending = m_pending_rx[dir];
+        const size_t capacity = CGlobalInfo::m_options.m_rx_dp_ring_size;
+        if (pending.size() >= capacity)
+            continue;
+        rte_mbuf *rx[64];
+        const uint16_t room = std::min<size_t>(64, capacity - pending.size());
+        const uint16_t n = m_ports[dir].m_port->rx_burst(m_rx_queue_id[dir], rx, room);
+        if (n) {
+            pending.insert(pending.end(), rx, rx + n);
+            received = true;
+        }
+    }
+    if (!received)
+        rte_delay_us(1);
+    return true;
+}
+
+void CCoreEthIFTcp::free_pending_rx() {
+    for (auto &pending : m_pending_rx) {
+        for (auto *m : pending)
+            rte_pktmbuf_free(m);
+        pending.clear();
+    }
+}
+#endif
+
 /**
  * when measureing performance with perf prefer drop in case of 
  * queue full 
@@ -1974,23 +2581,33 @@ HOT_FUNC int  CCoreEthIF::send_burst(CCorePerPort * lp_port,
 
     uint16_t ret = lp_port->m_port->tx_burst(lp_port->m_tx_queue_id,lp_port->m_table,len);
     if (likely( CGlobalInfo::m_options.m_is_queuefull_retry )) {
+        unsigned retries = 0;
         while ( unlikely( ret<len ) ){
-            rte_delay_us(1); 
             lp_stats->m_tx_queue_full += 1;
+            if (!wait_for_tx(retries++))
+                break;
+#ifdef __APPLE__
+            lp_port->m_port->tx_stats().retry(lp_port->m_tx_queue_id);
+#endif
             uint16_t ret1=lp_port->m_port->tx_burst(lp_port->m_tx_queue_id,
                                                     &lp_port->m_table[ret],
                                                     len-ret);
             ret+=ret1;
         }
-    } else {
-        /* CPU has burst of packets larger than TX can send. Need to drop packets */
-        if ( unlikely(ret < len) ) {
-            lp_stats->m_tx_drop += (len-ret);
-            uint16_t i;
-            for (i=ret; i<len;i++) {
-                rte_mbuf_t * m=lp_port->m_table[i];
-                rte_pktmbuf_free(m);
+    }
+    if (unlikely(ret < len)) {
+        lp_stats->m_tx_drop += len - ret;
+#ifdef __APPLE__
+        lp_port->m_port->tx_stats().drop(lp_port->m_tx_queue_id, len - ret);
+#endif
+        for (uint16_t i = ret; i < len; ++i) {
+#ifdef __APPLE__
+            if (!get_is_interactive() && !lp_port->m_port->is_dummy()) {
+                --lp_stats->m_tx_pkt;
+                lp_stats->m_tx_bytes -= rte_pktmbuf_pkt_len(lp_port->m_table[i]) + RTE_ETHER_CRC_LEN;
             }
+#endif
+            rte_pktmbuf_free(lp_port->m_table[i]);
         }
     }
 
@@ -2003,6 +2620,14 @@ int HOT_FUNC CCoreEthIF::send_pkt(CCorePerPort * lp_port,
                          CVirtualIFPerSideStats  * lp_stats
                          ){
 
+#ifdef __APPLE__
+    // Both batch data and probes pass here with their final wire lengths.
+    // send_burst subtracts any unsent tail before freeing it.
+    if (!get_is_interactive() && !lp_port->m_port->is_dummy()) {
+        ++lp_stats->m_tx_pkt;
+        lp_stats->m_tx_bytes += rte_pktmbuf_pkt_len(m) + RTE_ETHER_CRC_LEN;
+    }
+#endif
     uint16_t len = lp_port->m_len;
     lp_port->m_table[len]=m;
     len++;
@@ -2048,17 +2673,23 @@ HOT_FUNC int CCoreEthIF::send_one_pkt_lat(CCorePerPort *lp_port, rte_mbuf_t *m, 
     int ret = lp_port->m_port->tx_burst(lp_port->m_tx_queue_id_lat, &m, 1);
 
     if (likely( CGlobalInfo::m_options.m_is_queuefull_retry )) {
+        unsigned retries = 0;
         while ( unlikely( ret != 1 ) ){
-            rte_delay_us(1);
             lp_stats->m_tx_queue_full += 1;
+            if (!wait_for_tx(retries++))
+                break;
+#ifdef __APPLE__
+            lp_port->m_port->tx_stats().retry(lp_port->m_tx_queue_id_lat);
+#endif
             ret = lp_port->m_port->tx_burst(lp_port->m_tx_queue_id_lat, &m, 1);
         }
-    } else {
-        if ( unlikely( ret != 1 ) ) {
-            lp_stats->m_tx_drop ++;
-            rte_pktmbuf_free(m);
-            return 0;
-        }
+    }
+    if (unlikely(ret != 1)) {
+        lp_stats->m_tx_drop++;
+#ifdef __APPLE__
+        lp_port->m_port->tx_stats().drop(lp_port->m_tx_queue_id_lat, 1);
+#endif
+        rte_pktmbuf_free(m);
     }
     return ret;
 }
@@ -2125,7 +2756,24 @@ HOT_FUNC void CCoreEthIF::send_one_pkt(pkt_dir_t       dir,
 HOT_FUNC uint16_t CCoreEthIFTcp::rx_burst(pkt_dir_t dir,
                                  struct rte_mbuf **rx_pkts,
                                  uint16_t nb_pkts){
-    uint16_t res = m_ports[dir].m_port->rx_burst(m_rx_queue_id[dir],rx_pkts,nb_pkts);
+    uint16_t res;
+#ifdef __APPLE__
+    auto &pending = m_pending_rx[dir];
+    if (unlikely(!pending.empty())) {
+        res = std::min<size_t>(pending.size(), nb_pkts);
+        for (uint16_t i = 0; i < res; ++i) {
+            rx_pkts[i] = pending.front();
+            pending.pop_front();
+        }
+    } else
+#endif
+    {
+        res = m_ports[dir].m_port->rx_burst(m_rx_queue_id[dir],rx_pkts,nb_pkts);
+    }
+#ifdef __APPLE__
+    if (res)
+        m_rx_packets[dir] += res;
+#endif
     if (m_tunnel_callback != nullptr && dir == m_tunnel_port){
         int i, num=0;
         struct rte_mbuf *rx_pkts_tmp[nb_pkts];
@@ -2162,7 +2810,20 @@ HOT_FUNC int CCoreEthIFTcp::send_node(CGenNode *node){
             return (0);
         }
     }
+#ifdef __APPLE__
+    if (unlikely(!trex_tx_routes[lp_port->m_port->get_tvpid()].steer(node_tcp->mbuf))) {
+        ++lp_stats->m_tx_drop;
+        rte_pktmbuf_free(node_tcp->mbuf);
+        return 0;
+    }
+#endif
     TrexCaptureMngr::getInstance().handle_pkt_tx(node_tcp->mbuf, lp_port->m_port->get_tvpid());
+#ifdef __APPLE__
+    if (get_is_interactive()) {
+        ++lp_stats->m_tx_pkt;
+        lp_stats->m_tx_bytes += rte_pktmbuf_pkt_len(node_tcp->mbuf) + RTE_ETHER_CRC_LEN;
+    }
+#endif
     send_pkt(lp_port,node_tcp->mbuf,lp_stats);
     return (0);
 }
@@ -2398,10 +3059,21 @@ int CCoreEthIFStateless::send_node_common(CGenNode *node) {
         m = update_stat_node(node_sl, m);
     }
 
+#ifdef __APPLE__
+    if (unlikely(!trex_tx_routes[lp_port->m_port->get_tvpid()].steer(m))) {
+        ++lp_stats->m_tx_drop;
+        rte_pktmbuf_free(m);
+        return 0;
+    }
+    // Like ASTF, let the capture manager's atomic port mask select packets.
+    // A TX-only recorder does not need to redirect RX into service mode.
+    TrexCaptureMngr::getInstance().handle_pkt_tx(m, lp_port->m_port->get_tvpid());
+#else
     /* template boolean - this will be removed at compile time */
     if (SERVICE_MODE) {
         TrexCaptureMngr::getInstance().handle_pkt_tx(m, lp_port->m_port->get_tvpid());
     }
+#endif
 
     /* send */
     return send_node_packet(node_sl, m, lp_port, lp_stats);
@@ -2434,20 +3106,22 @@ void CCoreEthIF::handle_slowpath_features(CGenNode *node, rte_mbuf_t *m, uint8_t
 
     uint8_t mac_ip_overide_mode = CGlobalInfo::m_options.preview.get_mac_ip_overide_mode();
     if ( unlikely( mac_ip_overide_mode ) ) {
+        const uint32_t src = PKT_NTOHL(node->m_src_ip);
+        const uint32_t dst = PKT_NTOHL(node->m_dest_ip);
         switch ( mac_ip_overide_mode ) {
             case 1: /* MAC override, only src at client side */
                 /* client side */
                 if ( dir == CLIENT_SIDE ) {
-                    *((uint32_t*)(p+8)) = PKT_NTOHL(node->m_src_ip);
+                    memcpy(p + 8, &src, sizeof(src));
                 }
                 break;
             case 2: /* MAC override, all directions */
                 if ( dir == CLIENT_SIDE ) {
-                    *((uint32_t*)(p+8)) = PKT_NTOHL(node->m_src_ip);
-                    *((uint32_t*)(p+2)) = PKT_NTOHL(node->m_dest_ip);
+                    memcpy(p + 8, &src, sizeof(src));
+                    memcpy(p + 2, &dst, sizeof(dst));
                 } else {
-                    *((uint32_t*)(p+8)) = PKT_NTOHL(node->m_dest_ip);
-                    *((uint32_t*)(p+2)) = PKT_NTOHL(node->m_src_ip);
+                    memcpy(p + 8, &dst, sizeof(dst));
+                    memcpy(p + 2, &src, sizeof(src));
                 }
                 /* Only in case we override all directions we want to see if the dest mac is broadcast */
                 if (node->get_is_dest_mac_broadcast()) {
@@ -2618,6 +3292,12 @@ public:
         m_mgr        = mgr;
         m_port       = p;
         m_disable_rx = disable_rx_read;
+#ifdef __APPLE__
+        if (get_is_stateful()) {
+            m_disable_rx = false;
+            m_stf_rx.resize(CGlobalInfo::m_options.preview.getCores());
+        }
+#endif
     }
 
 
@@ -2634,20 +3314,29 @@ public:
     }
 
     virtual rte_mbuf_t * rx() {
-        if (m_disable_rx==false){
-            rte_mbuf_t * rx_pkts[1];
-            uint16_t cnt = m_port->rx_burst(0, rx_pkts, 1);
-            if (cnt) {
-                return (rx_pkts[0]);
-            } else {
-                return (0);
-            }
-        }else{
-            return (0);
-        }
+        rte_mbuf_t *pkt;
+        return rx_burst(&pkt, 1) ? pkt : nullptr;
     }
 
     virtual uint16_t rx_burst(struct rte_mbuf **rx_pkts, uint16_t nb_pkts) {
+#ifdef __APPLE__
+        // Keep the upstream latency, rx-check and NAT state on one RX core.
+        // Rotate after every burst, even if the previous queue was full.
+        if (!m_stf_rx.empty()) {
+            const uint16_t q = m_next_rx;
+            if (++m_next_rx == m_stf_rx.size())
+                m_next_rx = 0;
+            const uint16_t n = m_port->rx_burst(q, rx_pkts, nb_pkts);
+            if (unlikely(n && !m_stf_rx[q] && isVerbose(6))) {
+                flockfile(stdout);
+                printf("STF RX sample port %u queue %u:", m_port->get_tvpid(), q);
+                utl_rte_pktmbuf_dump_k12(stdout, rx_pkts[0]);
+                funlockfile(stdout);
+            }
+            m_stf_rx[q] += n;
+            return n;
+        }
+#endif
         if (m_disable_rx==false){
             uint16_t cnt = m_port->rx_burst(0, rx_pkts, nb_pkts);
             return (cnt);
@@ -2656,12 +3345,41 @@ public:
         }
     }
 
+#ifdef __APPLE__
+    uint64_t stf_rx_packets(uint16_t q) const { return m_stf_rx.at(q); }
+    void direct_probes(bool enable) {
+        m_direct_probes = enable;
+        m_next_rx = 0;
+        m_stf_rx.assign(enable || get_is_stateful() ? CGlobalInfo::m_options.preview.getCores() : 0, 0);
+        m_direct_bytes = 0;
+    }
+    uint64_t direct_bytes() const { return m_direct_bytes; }
+private:
+    bool m_direct_probes = false;
+    std::atomic<uint64_t> m_direct_bytes{0};
+    std::vector<uint64_t> m_stf_rx;
+    uint16_t m_next_rx = 0;
+#endif
 private:
       virtual int tx_common(rte_mbuf_t *m, bool fix_timestamp, bool add_hw_vlan) {
 
         if (add_hw_vlan) {
             apply_hw_vlan(m, m_port->get_tvpid());
         }
+#ifdef __APPLE__
+        const bool tag = !get_is_interactive() && (m->ol_flags & RTE_MBUF_F_TX_VLAN);
+        if (tag && rte_vlan_insert(&m) != 0)
+            return -1;
+        if (m_direct_probes) {
+            // Queue zero is idle until profile workers start. The latency
+            // generator has already stamped the packet and fixed ICMP.
+            const uint32_t bytes = rte_pktmbuf_pkt_len(m) + 4;
+            if (!m_port->tx_burst(0, &m, 1))
+                return -1;
+            m_direct_bytes += bytes;
+            return 0;
+        }
+#endif
 
         /* allocate node */
         CGenNodeLatencyPktInfo *node=(CGenNodeLatencyPktInfo * )CGlobalInfo::create_node();
@@ -2675,6 +3393,10 @@ private:
 
         if (fix_timestamp) {
             node->m_latency_offset = m_mgr->get_latency_header_offset();
+#ifdef __APPLE__
+            if (tag)
+                node->m_latency_offset += sizeof(rte_vlan_hdr);
+#endif
             node->m_update_ts = 1;
         } else {
             node->m_update_ts = 0;
@@ -2834,7 +3556,8 @@ COLD_FUNC void CGlobalStats::dump_json(std::string & json, bool baseline){
     json +="\"data\":{";
 
     char ts_buff[200];
-    snprintf(ts_buff , sizeof(ts_buff), "\"ts\":{\"value\":%lu, \"freq\":%lu},", os_get_hr_tick_64(), os_get_hr_freq());
+    snprintf(ts_buff, sizeof(ts_buff), "\"ts\":{\"value\":%" PRIu64 ", \"freq\":%" PRIu64 "},",
+             os_get_hr_tick_64(), os_get_hr_freq());
     json+= std::string(ts_buff);
 
 #define GET_FIELD(f) get_field(#f, f)
@@ -3028,7 +3751,7 @@ COLD_FUNC void CGlobalStats::DumpAllPorts(FILE *fd){
              (unsigned long long)m_open_flows,
              (unsigned long long)m_total_servers,
              (unsigned long long)m_active_sockets,
-             (float)m_active_sockets/(float)m_total_clients);
+             m_total_clients ? (float)m_active_sockets / m_total_clients : 0.0);
 
     if (m_total_alloc_error) {
         fprintf (fd," Total_alloc_err  : %llu         \n", (unsigned long long)m_total_alloc_error);
@@ -3107,32 +3830,32 @@ COLD_FUNC void CGlobalStats::Dump(FILE *fd,DumpFormat mode){
                 switch (i) {
                 case 0:
                     cnt=lp->opackets;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 1:
                     cnt=lp->obytes;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 2:
                     cnt=lp->ipackets;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 3:
                     cnt=lp->ibytes;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 4:
                     cnt=lp->ierrors;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 5:
                     cnt=lp->oerrors;
-                    fprintf(fd,"| %15lu ",cnt);
+                    fprintf(fd,"| %15" PRIu64 " ",cnt);
 
                     break;
                 case 6:
@@ -3164,6 +3887,9 @@ public:
         SHUTDOWN_SIGINT,
         SHUTDOWN_SIGTERM,
         SHUTDOWN_RPC_REQ,
+#ifdef __APPLE__
+        SHUTDOWN_STATS_FAILED,
+#endif
         SHUTDOWN_NOT_ENOGTH_CLIENTS
 
     } shutdown_rc_e;
@@ -3189,6 +3915,7 @@ public:
     int  cores_prob_init();
     int  queues_prob_init();
     int  device_start();
+    void stop_ports();
     int  device_rx_queue_flush();
     void init_vif_cores();
     
@@ -3218,12 +3945,8 @@ public:
      * call shutdown()
      */
     void mark_for_shutdown(shutdown_rc_e rc) {
-
-        if (is_marked_for_shutdown()) {
-            return;
-        }
-
-        m_mark_for_shutdown = rc;
+        shutdown_rc_e expected = SHUTDOWN_NONE;
+        m_mark_for_shutdown.compare_exchange_strong(expected, rc);
     }
 
     bool is_marked_for_shutdown() const {
@@ -3259,6 +3982,10 @@ private:
         case SHUTDOWN_RPC_REQ:
             return "server received RPC 'shutdown' request";
 
+#ifdef __APPLE__
+        case SHUTDOWN_STATS_FAILED:
+            return "cannot read port statistics";
+#endif
         case SHUTDOWN_NOT_ENOGTH_CLIENTS :
             return "there are not enogth clients for this rate, try to add more";
         default:
@@ -3279,11 +4006,18 @@ public:
     int start_master_astf_batch();
     int start_master_astf();
 
+    void load_stf_profile(uint32_t workers);
     int start_master_statefull();
     int start_master_stateless();
     int run_in_core(virtual_thread_id_t virt_core_id);
     int run_in_rx_core();
     int run_in_master();
+#ifdef __APPLE__
+    void direct_probes(bool enable) {
+        for (int i = 0; i < m_max_ports; ++i)
+            m_latency_vm_vports[i].direct_probes(enable);
+    }
+#endif
 
     void handle_fast_path();
     void handle_slow_path();
@@ -3318,6 +4052,10 @@ private:
 public:
 
     void sync_threads_stats();
+#ifdef __APPLE__
+    int failed_stats_port() const;
+    void require_stats(int port = -1) const;
+#endif
     void publish_async_data(bool sync_now, bool baseline = false);
     void publish_async_barrier(uint32_t key);
     void publish_async_port_attr_changed(uint8_t port_id);
@@ -3358,7 +4096,11 @@ public:
     float        m_expected_bps;//bps
     float        m_last_total_cps;
 
-    CPhyEthIF          *m_ports[TREX_MAX_PORTS];
+    CPhyEthIF          *m_ports[TREX_MAX_PORTS] = {};
+    bool                m_port_stop_failed = false;
+#ifdef __APPLE__
+    bool                m_stats_failed = false;
+#endif
     CCoreEthIF          m_cores_vif_stf[BP_MAX_CORES]; /* counted from 1 , 2,3 core zero is reserved - stateful */
     CCoreEthIFStateless m_cores_vif_stl[BP_MAX_CORES]; /* counted from 1 , 2,3 core zero is reserved - stateless*/
     CCoreEthIFTcp       m_cores_vif_tcp[BP_MAX_CORES];
@@ -3380,7 +4122,7 @@ private:
     std::recursive_mutex  m_cp_lock;
 
     TrexMonitor           m_monitor;
-    shutdown_rc_e         m_mark_for_shutdown;
+    std::atomic<shutdown_rc_e> m_mark_for_shutdown;
     bool                  m_mark_not_enogth_clients;
 
 public:
@@ -3388,7 +4130,7 @@ public:
     CSyncBarrier *        m_sync_barrier;
 
 	/* last */
-	volatile uint8_t    m_signal[BP_MAX_CORES] __rte_cache_aligned ; // Signal to main core when DP thread finished
+    std::atomic<uint8_t> m_signal[BP_MAX_CORES] __rte_cache_aligned;
 } __rte_cache_aligned;
 
 // Before starting, send gratuitous ARP on our addresses, and try to resolve dst MAC addresses.
@@ -3406,7 +4148,16 @@ COLD_FUNC void CGlobalTRex::pre_test() {
     bool need_grat_arp[TREX_MAX_PORTS];
 
     if (CGlobalInfo::m_options.preview.get_is_client_cfg_enable()) {
-        std::vector<ClientCfgCompactEntry *> conf;
+        // get_client_cfg_ip_list allocates entries as it visits each group.
+        // Keep ownership even when a later group fails validation.
+        struct ClientEntries {
+            std::vector<ClientCfgCompactEntry *> entries;
+            ~ClientEntries() {
+                for (auto *entry : entries)
+                    delete entry;
+            }
+        } clients;
+        auto &conf = clients.entries;
         m_fl.get_client_cfg_ip_list(conf);
 
         // If we got src MAC for port in global config, take it, otherwise use src MAC from DPDK
@@ -3422,6 +4173,10 @@ COLD_FUNC void CGlobalTRex::pre_test() {
             uint32_t dst_ip = (*it)->get_dst_ip();
             uint32_t src_ip = (*it)->get_src_ip();
 
+#ifdef __APPLE__
+            if (port >= m_max_ports)
+                throw TrexException("Client configuration refers to unavailable port " + std::to_string(port));
+#endif
             for (int i = 0; i < count; i++) {
                 //??? handle ipv6;
                 if ((*it)->is_ipv4()) {
@@ -3433,15 +4188,17 @@ COLD_FUNC void CGlobalTRex::pre_test() {
                 if (!src_ip) {
                     fprintf(stderr, "No matching src ip for port: %d ip:%s vlan: %d\n"
                             , port, ip_to_str(dst_ip).c_str(), vlan);
+#ifdef __APPLE__
+                    throw TrexException("Specify src_ip in the client configuration or ip in the TRex port configuration");
+#else
                     fprintf(stderr, "You must specify src_ip in client config file or in TRex config file\n");
                     exit(1);
+#endif
                 }
             }
             pretest.add_ip(port, src_ip, vlan, port_macs[port]);
             COneIPv4Info ipv4(src_ip, vlan, port_macs[port], port);
             m_mg.add_grat_arp_src(ipv4);
-
-            delete *it;
         }
         if ( isVerbose(1)) {
             fprintf(stdout, "*******Pretest for client cfg********\n");
@@ -3481,13 +4238,20 @@ COLD_FUNC void CGlobalTRex::pre_test() {
         pif->set_port_rcv_all(true);
     }
 
-    pretest.send_grat_arp_all();
+    if (CGlobalInfo::m_options.m_arp_ref_per)
+        pretest.send_grat_arp_all();
     bool ret;
     int count = 0;
     int limit = CGlobalInfo::m_options.m_arp_req_limit;
     bool resolve_failed = false;
     do {
         ret = pretest.resolve_all();
+#ifdef __APPLE__
+        // A zero request limit allows indefinite retries. Honour shutdown
+        // before sending another round or starting any traffic workers.
+        if (!ret && is_marked_for_shutdown())
+            throw TrexException("ARP resolution interrupted: " + get_shutdown_cause());
+#endif
         count++;
     } while ((ret != true) && ((limit == 0) || (count < limit)));
     if (ret != true) {
@@ -3510,7 +4274,11 @@ COLD_FUNC void CGlobalTRex::pre_test() {
                     ip->dump(stderr, "  ");
                 }
             }
+#ifdef __APPLE__
+            throw TrexException("Client next-hop resolution failed");
+#else
             exit(1);
+#endif
         }
         m_fl.set_client_config_resolved_macs(&pretest_result);
         if ( isVerbose(1) ) {
@@ -3551,7 +4319,11 @@ COLD_FUNC void CGlobalTRex::pre_test() {
                     if (get_is_interactive()) {
                         continue;
                     } else {
+#ifdef __APPLE__
+                        throw TrexException("Gateway resolution failed on port " + std::to_string(port_id));
+#else
                         exit(1);
+#endif
                     }
                 }
 
@@ -3765,7 +4537,12 @@ COLD_FUNC void CGlobalTRex::rx_batch_conf(void) {
 
     uint32_t latency_rate=CGlobalInfo::m_options.m_latency_rate;
 
-    if ( latency_rate ) {
+#ifdef __APPLE__
+    // RX_MSG and FLOW_SYNC keep the scheduler running without injecting
+    // latency probes when both ARP refresh and -l are off.
+    mg_cfg.m_cps = latency_rate;
+#else
+    if (latency_rate) {
         mg_cfg.m_cps = (double)latency_rate ;
     } else {
         // If RX core needed, we need something to make the scheduler running.
@@ -3776,6 +4553,7 @@ COLD_FUNC void CGlobalTRex::rx_batch_conf(void) {
             mg_cfg.m_cps = 0;
         }
     }
+#endif
 
     if ( !get_dpdk_mode()->is_hardware_filter_needed() ) {
         /* vm mode, indirect queues  */
@@ -3843,6 +4621,13 @@ COLD_FUNC int  CGlobalTRex::device_start(void){
         _if->conf_queues();
         _if->stats_clear();
         _if->start();
+#ifdef __APPLE__
+        if (_if->shared()) {
+            if (CGlobalInfo::m_options.preview.get_defer_start_queues())
+                _if->start_queues();
+            continue;
+        }
+#endif
         _if->configure_rss();
         if (CGlobalInfo::m_options.preview.getPromMode()) {
             _if->get_port_attr()->set_promiscuous(true);
@@ -3877,7 +4662,7 @@ COLD_FUNC int  CGlobalTRex::device_start(void){
                 printf(" WARNING : there is no link on one of the ports, driver support auto drop in case of link down - continue\n");
             } else {
                 dump_links_status(stdout);
-                rte_exit(EXIT_FAILURE, " One of the links is down \n");
+                port_setup_error("One of the links is down");
             }
         }
     } else {
@@ -3922,7 +4707,8 @@ CGlobalTRex::init_vif_cores() {
 
     m_rx_core_tx_q_id = get_rx_core_tx_queue_id();
     fprintf(stdout," -------------------------------\n");
-    fprintf(stdout, "RX core uses TX queue number %d on all ports\n", (int)m_rx_core_tx_q_id);
+    if (m_rx_core_tx_q_id != INVALID_TX_QUEUE_ID)
+        fprintf(stdout, "RX core uses TX queue number %d on all ports\n", (int)m_rx_core_tx_q_id);
     CCoreEthIF::DumpIfCfgHeader(stdout);
     for (int i = 0; i < get_cores_tx(); i++) {
         m_cores_vif[i+1]->DumpIfCfg(stdout);
@@ -3962,8 +4748,10 @@ COLD_FUNC bool CGlobalTRex::Create(){
 
     bool is_astf_best_effort_mode = get_mode()->is_astf_best_effort_mode();
     if (is_astf_best_effort_mode) {
-        // set data needed for this mode
-        CGlobalInfo::m_options.m_tx_ring_size = dpdk_p.tx_desc_num;
+        // A bulk redirect must fit even on a device with very shallow TX
+        // queues. A power-of-two DPDK ring reserves one slot.
+        CGlobalInfo::m_options.m_tx_ring_size =
+            std::max<uint16_t>(dpdk_p.tx_desc_num, 2 * MbufCachePerDp::MBUF_CACHE_SIZE);
         CGlobalInfo::m_options.m_reta_mask = 0xFF;
         CGlobalInfo::m_options.m_astf_best_effort_mode = true;
     }
@@ -3992,6 +4780,10 @@ COLD_FUNC bool CGlobalTRex::Create(){
 
     device_start();
     dump_config(stdout);
+#ifdef __APPLE__
+    if (CGlobalInfo::m_options.m_debug_pkt_proto)
+        return true; // No RPC server, workers or traffic profiles for a packet diagnostic.
+#endif
     m_sync_barrier = new CSyncBarrier(get_cores_tx(), 1.0);
 
 
@@ -4136,17 +4928,21 @@ COLD_FUNC void CGlobalTRex::init_astf_batch() {
 
 
 COLD_FUNC void CGlobalTRex::init_stf() {
+#ifndef __APPLE__
     CFlowsYamlInfo  pre_yaml_info;
     
     pre_yaml_info.load_from_yaml_file(CGlobalInfo::m_options.cfg_file);
+#endif
     if ( isVerbose(0) ){
         CGlobalInfo::m_options.dump(stdout);
         CGlobalInfo::m_memory_cfg.Dump(stdout);
     }
     
+#ifndef __APPLE__
     if (pre_yaml_info.m_vlan_info.m_enable) {
         CGlobalInfo::m_options.preview.set_vlan_mode_verify(CPreviewMode::VLAN_MODE_LOAD_BALANCE);
     }
+#endif
         
     for (int i = 0; i < get_cores_tx(); i++) {
         m_cores_vif[i + 1] = &m_cores_vif_stf[i + 1];
@@ -4163,6 +4959,9 @@ COLD_FUNC void CGlobalTRex::init_stf() {
 
 COLD_FUNC void CGlobalTRex::Delete(){
 
+    // All packet producers have stopped. Finish capture I/O while the RX
+    // core and its watchdog registration still exist.
+    TrexCaptureMngr::getInstance().reset();
     m_zmq_publisher.Delete();
 
     if (m_stx) {
@@ -4175,6 +4974,12 @@ COLD_FUNC void CGlobalTRex::Delete(){
         delete m_ports[i];
     }
 
+#ifdef __APPLE__
+    if (CGlobalInfo::m_options.m_debug_pkt_proto) {
+        CMsgIns::Ins()->Delete();
+        return;
+    }
+#endif
     m_fl.Delete();
     m_mg.Delete();
     
@@ -4184,6 +4989,7 @@ COLD_FUNC void CGlobalTRex::Delete(){
 }
 
 
+#ifndef __APPLE__
 static bool is_valid_dpdk_limits(struct rte_eth_desc_lim * lim){
     if ((lim->nb_min>0) && (lim->nb_max>0)) {
         return (true);
@@ -4200,6 +5006,7 @@ static bool is_val_not_in_range_dpdk_limits(struct rte_eth_desc_lim * lim,
     }
     return (false);
 }
+#endif
 
 COLD_FUNC void  dump_dpdk_devices(void){
         printf(" DPDK devices %d : %d \n", rte_eth_dev_count_avail(),
@@ -4208,7 +5015,11 @@ COLD_FUNC void  dump_dpdk_devices(void){
         char name[100];
         int j;
         for (j=0; j < rte_eth_dev_count_total(); j++){
+#if RTE_VERSION >= RTE_VERSION_NUM(26, 11, 0, 0)
+            if (rte_eth_dev_get_name_by_port((uint16_t)j, name, sizeof(name)) == 0) {
+#else
             if (rte_eth_dev_get_name_by_port((uint16_t)j,name) == 0) {
+#endif
                 printf(" %d : vdev %s \n",j,name);
             }
         }
@@ -4287,23 +5098,34 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
     int i;
     struct rte_eth_dev_info dev_info, dev_info1;
     bool found_non_dummy = false;
+#ifdef __APPLE__
+    DarwinPortLimits limits;
+#endif
 
     for (i=0; i<m_max_ports; i++) {
         CTVPort ctvport = CTVPort(i);
         if ( ctvport.is_dummy() ) {
             continue;
         }
-        if ( found_non_dummy ) {
-            rte_eth_dev_info_get(CTVPort(i).get_repid(),&dev_info1);
-            if ( strcmp(dev_info1.driver_name,dev_info.driver_name)!=0) {
-                printf(" ERROR all device should have the same type  %s != %s \n",dev_info1.driver_name,dev_info.driver_name);
-                exit(1);
-            }
-        } else {
-            found_non_dummy = true;
-            rte_eth_dev_info_get(ctvport.get_repid(), &dev_info);
+        auto &current = found_non_dummy ? dev_info1 : dev_info;
+        if (rte_eth_dev_info_get(ctvport.get_repid(), &current) != 0)
+            rte_exit(EXIT_FAILURE, "Cannot query device on port %d\n", i);
+#ifdef __APPLE__
+        try {
+            limits.include(current, ps->preview.getCores());
+        } catch (const std::invalid_argument &e) {
+            rte_exit(EXIT_FAILURE, "Port %d: %s\n", i, e.what());
         }
+#else
+        if (found_non_dummy && strcmp(current.driver_name, dev_info.driver_name) != 0) {
+            printf(" ERROR all device should have the same type  %s != %s \n",current.driver_name,dev_info.driver_name);
+            exit(1);
+        }
+#endif
+        found_non_dummy = true;
     }
+    if (!found_non_dummy)
+        rte_exit(EXIT_FAILURE, "No non-dummy ports configured\n");
 
     if ( ps->preview.getVMode() > 0){
         printf("\n\n");
@@ -4315,10 +5137,10 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
         printf("max_tx_queues  : %d \n",dev_info.max_tx_queues);
         printf("max_mac_addrs  : %d \n",dev_info.max_mac_addrs);
 
-        printf("rx_offload_capa : 0x%lx \n",dev_info.rx_offload_capa);
-        printf("tx_offload_capa : 0x%lx \n",dev_info.tx_offload_capa);
+        printf("rx_offload_capa : 0x%" PRIx64 " \n",dev_info.rx_offload_capa);
+        printf("tx_offload_capa : 0x%" PRIx64 " \n",dev_info.tx_offload_capa);
         printf("rss reta_size   : %d \n",dev_info.reta_size);
-        printf("flow_type_rss   : 0x%lx \n",dev_info.flow_type_rss_offloads);
+        printf("flow_type_rss   : 0x%" PRIx64 " \n",dev_info.flow_type_rss_offloads);
         printf("tx_desc_max     : %u \n",dev_info.tx_desc_lim.nb_max);
         printf("tx_desc_min     : %u \n",dev_info.tx_desc_lim.nb_min);
         printf("rx_desc_max     : %u \n",dev_info.rx_desc_lim.nb_max);
@@ -4336,11 +5158,21 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
     }
 
     /* update default mtu based on the dev info */
+#ifdef __APPLE__
+    try {
+        m_port_cfg.m_port_conf.rxmode.mtu = limits.mtu(global_platform_cfg_info.m_port_mtu);
+        ps->m_port_mtu = m_port_cfg.m_port_conf.rxmode.mtu;
+    } catch (const std::invalid_argument &e) {
+        rte_exit(EXIT_FAILURE, "%s\n", e.what());
+    }
+#else
     uint32_t overhead_len = trex_dev_get_overhead_len(dev_info.max_rx_pktlen, dev_info.max_mtu);
     m_port_cfg.m_port_conf.rxmode.mtu = dev_info.max_rx_pktlen - overhead_len;
+#endif
 
     m_port_cfg.update_var();
 
+#ifndef __APPLE__
     if (global_platform_cfg_info.m_port_mtu) {
         m_port_cfg.m_port_conf.rxmode.mtu = global_platform_cfg_info.m_port_mtu;
     }
@@ -4351,6 +5183,7 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
                (int)dev_info.max_rx_pktlen);
          m_port_cfg.m_port_conf.rxmode.mtu = dev_info.max_rx_pktlen;
     }
+#endif
 
     uint16_t tx_queues = get_dpdk_mode()->dp_rx_queues();
      int dp_cores = CGlobalInfo::m_options.preview.getCores();
@@ -4389,7 +5222,16 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
         }
     }
 
-    if ( is_valid_dpdk_limits(&dev_info.tx_desc_lim) && 
+#ifdef __APPLE__
+    CTrexDpdkParams params;
+    get_dpdk_drv_params(params);
+    auto &cfg = global_platform_cfg_info;
+    cfg.m_tx_desc = limits.tx.fit(params.tx_desc_num);
+    cfg.m_rx_desc = limits.rx.fit(params.rx_desc_num_data_q);
+    if (cfg.m_tx_desc != params.tx_desc_num || cfg.m_rx_desc != params.rx_desc_num_data_q)
+        printf("Adjusted queue depths to common limits: %u RX, %u TX\n", cfg.m_rx_desc, cfg.m_tx_desc);
+#else
+    if ( is_valid_dpdk_limits(&dev_info.tx_desc_lim) &&
          is_valid_dpdk_limits(&dev_info.rx_desc_lim)) {
         /* driver support min/max descriptors*/
         CTrexDpdkParams dpdk_p;
@@ -4419,6 +5261,7 @@ COLD_FUNC int  CGlobalTRex::device_prob_init(void){
         }
     }
 
+#endif
     return (0);
 }
 
@@ -4471,7 +5314,7 @@ COLD_FUNC int  CGlobalTRex::queues_prob_init(){
 COLD_FUNC void CGlobalTRex::dump_config(FILE *fd){
     fprintf(fd," number of ports         : %u \n",m_max_ports);
     fprintf(fd," max cores for 2 ports   : %u \n",m_cores_to_dual_ports);
-    fprintf(fd," tx queues per port      : %u \n",m_max_queues_per_port);
+    fprintf(fd," tx queues per port      : %u \n",get_dpdk_mode()->total_tx_queues());
 }
 
 
@@ -4585,10 +5428,18 @@ COLD_FUNC void CGlobalTRex::dump_post_test_stats(FILE *fd){
         tx_arp += _if->get_ignore_stats().get_tx_arp();
         rx_arp += _if->get_ignore_stats().get_rx_arp();
     }
-    if ( CGlobalInfo::m_options.is_latency_enabled() ){
+#ifdef __APPLE__
+    if (CGlobalInfo::m_options.preview.getOnlyLatency()) {
+        sw_pkt_out += m_mg.get_total_pkt();
+        for (i = 0; i < m_max_ports; ++i)
+            sw_pkt_out_bytes += m_latency_vm_vports[i].direct_bytes();
+    }
+#else
+    if (CGlobalInfo::m_options.is_latency_enabled()) {
         sw_pkt_out += m_mg.get_total_pkt();
         sw_pkt_out_bytes +=m_mg.get_total_bytes();
     }
+#endif
 
 
     fprintf (fd," summary stats \n");
@@ -5007,6 +5858,10 @@ COLD_FUNC void CGlobalTRex::dump_template_info(std::string & json){
 COLD_FUNC void CGlobalTRex::dump_stats(FILE *fd, CGlobalStats::DumpFormat format){
 
     sync_threads_stats();
+#ifdef __APPLE__
+    if (failed_stats_port() >= 0)
+        return;
+#endif
 
     if (format==CGlobalStats::dmpTABLE) {
         if ( m_io_modes.m_g_mode == CTrexGlobalIoMode::gNORMAL ){
@@ -5047,6 +5902,22 @@ COLD_FUNC void CGlobalTRex::sync_threads_stats() {
     get_stats(m_stats);
 }
 
+#ifdef __APPLE__
+int CGlobalTRex::failed_stats_port() const {
+    for (unsigned i = 0; i < m_max_ports; ++i)
+        if (!m_ports[i]->stats_valid())
+            return i;
+    return -1;
+}
+
+void CGlobalTRex::require_stats(int port) const {
+    if (port < 0)
+        port = failed_stats_port();
+    if (port >= 0 && !m_ports[port]->stats_valid())
+        throw TrexException("Cannot read statistics for port " + std::to_string(port));
+}
+#endif
+
 COLD_FUNC void
 CGlobalTRex::publish_async_data(bool sync_now, bool baseline) {
     std::string json;
@@ -5055,6 +5926,14 @@ CGlobalTRex::publish_async_data(bool sync_now, bool baseline) {
         sync_threads_stats();
     }
 
+#ifdef __APPLE__
+    // An explicit barrier must fail before the client accepts a baseline.
+    // Periodic publication can resume at the next complete reading.
+    if (sync_now)
+        require_stats();
+    else if (failed_stats_port() >= 0)
+        return;
+#endif
     /* common stats */
     m_stats.dump_json(json, baseline);
     m_zmq_publisher.publish_json(json);
@@ -5088,11 +5967,17 @@ COLD_FUNC void CGlobalTRex:: publish_async_port_attr_changed(uint8_t port_id) {
 
 COLD_FUNC void CGlobalTRex::global_stats_to_json(Json::Value &output) {
     sync_threads_stats();
+#ifdef __APPLE__
+    require_stats();
+#endif
     m_stats.global_stats_to_json(output);
 }
 
 COLD_FUNC void CGlobalTRex::port_stats_to_json(Json::Value &output, uint8_t port_id) {
     sync_threads_stats();
+#ifdef __APPLE__
+    require_stats(port_id);
+#endif
     m_stats.port_stats_to_json(output, port_id);
 }
 
@@ -5274,10 +6159,14 @@ COLD_FUNC void CGlobalTRex::handle_fast_path() {
   }
 }
 
-/**
- * shutdown sequence
- *
- */
+COLD_FUNC void CGlobalTRex::stop_ports() {
+    // Report teardown errors after trying every port and restoring the terminal.
+    for (int i = 0; i < m_max_ports; ++i) {
+        if (m_ports[i] && !m_ports[i]->stop())
+            m_port_stop_failed = true;
+    }
+}
+
 COLD_FUNC void CGlobalTRex::shutdown() {
     std::stringstream ss;
 
@@ -5295,16 +6184,49 @@ COLD_FUNC void CGlobalTRex::shutdown() {
     /* first stop the WD */
     TrexWatchDog::getInstance().stop();
 
-    /* interactive shutdown */
-    m_stx->shutdown(false);
-    wait_for_all_cores();
-    m_stx->shutdown(true);
-
-    /* shutdown drivers */
-    for (int i = 0; i < m_max_ports; i++) {
-        m_ports[i]->stop();
+    /* Request worker shutdown. */
+#ifdef __APPLE__
+    if (!CGlobalInfo::m_options.preview.getOnlyLatency())
+#endif
+        m_stx->shutdown(false);
+#ifdef __APPLE__
+    if (get_is_stateful()) {
+        // Keep polling the peer queues while the workers flush their final
+        // bursts, including on SIGTERM. Bound the wait for a stalled worker.
+        const double deadline = now_sec() + 1.0;
+        while (!is_all_dp_cores_finished() && now_sec() < deadline)
+            delay(1);
+        m_mg.stop();
     }
+#endif
+    wait_for_all_cores();
+#ifdef __APPLE__
+    if (!is_all_cores_finished())
+        rte_exit(EXIT_FAILURE, "TRex workers failed to stop\n");
+    if (get_is_stateful() || get_op_mode() == OP_MODE_ASTF_BATCH)
+        m_mg.discard_queued_packets();
+    if (get_is_tcp_mode()) {
+        for (int i = 1; i <= get_cores_tx(); ++i)
+            m_cores_vif_tcp[i].free_pending_rx();
+    }
+    if (!get_is_interactive() && !m_stats_failed) {
+        // Read final counters while the ports and profile are still alive.
+        // A short batch may finish before the first periodic histogram update.
+        if (CGlobalInfo::m_options.is_latency_enabled())
+            m_mg.update();
+        stop_master();
+    }
+    if (get_op_mode() == OP_MODE_ASTF_BATCH) {
+        for (auto *worker : m_fl.m_threads_info) {
+            worker->unload_tcp_profile();
+            worker->remove_tcp_profile(0);
+        }
+    }
+#endif
+    m_stx->shutdown(true);
+    stop_ports();
 
+#ifndef __APPLE__
     if (m_mark_for_shutdown != SHUTDOWN_TEST_ENDED) {
         /* we should stop latency and exit to stop agents */
         Delete();
@@ -5313,9 +6235,21 @@ COLD_FUNC void CGlobalTRex::shutdown() {
         }
         exit(-1);
     }
+#endif
 }
 
 
+
+static void set_realtime_priority(const char *role) {
+    struct sched_param param = {};
+    param.sched_priority = sched_get_priority_max(SCHED_FIFO);
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (rc) {
+        fprintf(stderr, "Cannot set SCHED_FIFO on %s: %s\n", role, strerror(rc));
+        exit(EXIT_FAILURE);
+    }
+    printf("%s: SCHED_FIFO priority %d\n", role, param.sched_priority);
+}
 
 COLD_FUNC int CGlobalTRex::run_in_rx_core(void){
 
@@ -5325,12 +6259,7 @@ COLD_FUNC int CGlobalTRex::run_in_rx_core(void){
 
     /* set RT mode if set */
     if (lp->get_rt_prio_mode()) {
-        struct sched_param param;
-        param.sched_priority = sched_get_priority_max(SCHED_FIFO);
-        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0) {
-            perror("setting RT priroity mode on RX core failed with error");
-            exit(EXIT_FAILURE);
-        }
+        set_realtime_priority("TRex RX");
     }
 
     /* will block until RX core is signaled to stop */
@@ -5348,15 +6277,11 @@ COLD_FUNC int CGlobalTRex::run_in_core(virtual_thread_id_t virt_core_id){
 
     /* set RT mode if set */
     if (lp->get_rt_prio_mode()) {
-        struct sched_param param;
-        param.sched_priority = sched_get_priority_max(SCHED_FIFO);
-        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0) {
-            perror("setting RT priroity mode on DP core failed with error");
-            exit(EXIT_FAILURE);
-        }
+        set_realtime_priority(ss.str().c_str());
     }
 
 
+#ifndef __APPLE__
     if ( lp->getSingleCore() &&
          (virt_core_id==2 ) &&
          (lp-> getCores() ==1) ){
@@ -5364,6 +6289,7 @@ COLD_FUNC int CGlobalTRex::run_in_core(virtual_thread_id_t virt_core_id){
         m_signal[virt_core_id]=1;
         return (0);
     }
+#endif
 
 
     assert(m_fl_was_init);
@@ -5387,11 +6313,17 @@ COLD_FUNC int CGlobalTRex::run_in_core(virtual_thread_id_t virt_core_id){
 
 COLD_FUNC int CGlobalTRex::stop_master(){
 
+#ifndef __APPLE__
     delay(1000);
+#endif
     fprintf(stdout," ==================\n");
     fprintf(stdout," interface sum \n");
     fprintf(stdout," ==================\n");
     dump_stats(stdout,CGlobalStats::dmpSTANDARD);
+#ifdef __APPLE__
+    if (m_stats_failed)
+        return -1;
+#endif
     fprintf(stdout," ==================\n");
     fprintf(stdout," \n\n");
 
@@ -5409,6 +6341,24 @@ COLD_FUNC int CGlobalTRex::stop_master(){
 
         erf_vif->DumpCoreStats(stdout);
         erf_vif->DumpIfStats(stdout);
+#ifdef __APPLE__
+        if (get_is_stateful() || CGlobalInfo::m_options.preview.getOnlyLatency()) {
+            const unsigned pair = lpt->getDualPortId();
+            const unsigned q = i / get_base_num_cores();
+            printf("%s pair %u queue %u: client_rx=%" PRIu64 " server_rx=%" PRIu64 "\n",
+                   get_is_stateful() ? "STF" : "ASTF", pair, q,
+                   m_latency_vm_vports[2 * pair].stf_rx_packets(q),
+                   m_latency_vm_vports[2 * pair + 1].stf_rx_packets(q));
+        } else if (get_op_mode() == OP_MODE_ASTF_BATCH) {
+            auto &vif = m_cores_vif_tcp[i + 1];
+            auto &stats = lpt->m_c_tcp->m_ft.m_sts.m_sts;
+            printf("ASTF pair %u queue %u: client_rx=%" PRIu64 " server_rx=%" PRIu64
+                   " redirect_tx=%u redirect_rx=%u redirect_drop=%u\n",
+                   lpt->getDualPortId(), vif.m_rx_queue_id[CLIENT_SIDE],
+                   vif.m_rx_packets[CLIENT_SIDE], vif.m_rx_packets[SERVER_SIDE],
+                   stats.m_rss_redirect_tx, stats.m_rss_redirect_rx, stats.m_rss_redirect_drops);
+        }
+#endif
         total_tx_rx_check+=erf_vif->get_stats()[CLIENT_SIDE].m_tx_rx_check_pkt+
             erf_vif->get_stats()[SERVER_SIDE].m_tx_rx_check_pkt;
     }
@@ -5427,12 +6377,18 @@ COLD_FUNC int CGlobalTRex::stop_master(){
         fprintf(stdout," ==================\n");
         m_mg.DumpShort(stdout);
         m_mg.Dump(stdout);
+    }
+    if (get_is_rx_check_mode()) {
         m_mg.DumpShortRxCheck(stdout);
         m_mg.DumpRxCheck(stdout);
         m_mg.DumpRxCheckVerification(stdout,total_tx_rx_check);
     }
 
     dump_stats(stdout,CGlobalStats::dmpSTANDARD);
+#ifdef __APPLE__
+    if (m_stats_failed)
+        return -1;
+#endif
     dump_post_test_stats(stdout);
 
     vector<CSTTCp *> sttcp_list;
@@ -5543,6 +6499,8 @@ COLD_FUNC int CGlobalTRex::start_master_astf_common() {
 
 COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
 
+    CAstfDB *db = CAstfDB::instance();
+#ifndef __APPLE__
     std::string json_file_name = "/tmp/astf";
     if (CGlobalInfo::m_options.prefix.size() != 0) {
         json_file_name += "-" + CGlobalInfo::m_options.prefix;
@@ -5551,11 +6509,11 @@ COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
 
     fprintf(stdout, "Using json file %s\n", json_file_name.c_str());
 
-    CAstfDB * db=CAstfDB::instance();
     /* load json */
     if (! db->parse_file(json_file_name) ) {
        exit(-1);
     }
+#endif
 
     CTupleGenYamlInfo  tuple_info;
     db->get_tuple_info(tuple_info);
@@ -5564,6 +6522,7 @@ COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
 
     /* client config for ASTF this is a patch.. we would need to remove this in interactive mode */
     if (CGlobalInfo::m_options.client_cfg_file != "") {
+#ifndef __APPLE__
         try {
             m_fl.load_client_config_file(CGlobalInfo::m_options.client_cfg_file);
         } catch (const std::runtime_error &e) {
@@ -5571,6 +6530,7 @@ COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
             exit(-1);
         }
         CGlobalInfo::m_options.preview.set_client_cfg_enable(true);
+#endif
         m_fl.set_client_config_tuple_gen_info(&tuple_info); // build TBD YAML
         pre_test();
 
@@ -5579,6 +6539,9 @@ COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
     }
 
     /* verify options */
+#ifdef __APPLE__
+    CGlobalInfo::m_options.verify();
+#else
     try {
         CGlobalInfo::m_options.verify();
     } catch (const std::runtime_error &e) {
@@ -5587,13 +6550,14 @@ COLD_FUNC int CGlobalTRex::start_master_astf_batch() {
     }
 
 
-    int num_dp_cores = CGlobalInfo::m_options.preview.getCores() * CGlobalInfo::m_options.get_expected_dual_ports();
+    int num_dp_cores = CGlobalInfo::m_options.get_number_of_dp_cores_needed();
     CJsonData_err err_obj = db->verify_data(num_dp_cores);
 
     if (err_obj.is_error()) {
         std::cerr << "Error: " << err_obj.description() << std::endl;
         exit(-1);
     }
+#endif
 
     CTcpLatency lat;
     db->get_latency_params(lat);
@@ -5620,15 +6584,106 @@ COLD_FUNC int CGlobalTRex::start_master_astf() {
 }
 
 
-COLD_FUNC int CGlobalTRex::start_master_statefull() {
-    int i;
-    for (i=0; i<BP_MAX_CORES; i++) {
-        m_signal[i]=0;
+#ifdef __APPLE__
+// The legacy application plugins edit fixed offsets in specific captures.
+// Validate those ranges before a worker can enter the payload VM. Allow for
+// the longest address and port strings that the plugin can substitute.
+static unsigned stf_plugin_growth(CPacketIndication &pkt, const CFlowYamlInfo &flow) {
+    const unsigned id = pkt.m_desc.getFlowId();
+    const unsigned n = pkt.m_desc.getFlowPktNum();
+    const unsigned addr = pkt.is_ipv6() ? INET6_ADDRSTRLEN + 2 : INET_ADDRSTRLEN;
+    const unsigned payload = pkt.m_payload_len;
+    switch (flow.m_plugin_id) {
+    case 0:
+        return 0;
+    case mpDYN_PYLOAD:
+        if (id == 0)
+            return 0;
+        break;
+    case mpDHCP_REQ_ACK:
+        if (id <= 1 && pkt.m_desc.IsUdp() && payload >= CMiniVMDHCPPayload().get_client_mac_end_offset())
+            return 0;
+        break;
+    case mpAVL_HTTP_BROWSIN:
+        if (id == 0 && pkt.m_desc.IsTcp() && (n != 3 || payload >= 34))
+            return n == 3 ? addr - 8 : 0;
+        break;
+    case mpSIP_VOICE:
+        if (id == 1)
+            return 0;
+        if (id == 0 && pkt.m_desc.IsUdp()) {
+            if (n > 1)
+                return 0;
+            if (payload >= (n == 0 ? 440 : 431))
+                return (addr - 9) * 3 + 2 * INET_PORTSTRLEN - 9;
+        }
+        break;
+    case mpRTSP: {
+        // End of the last replacement in each control packet (see rtsp_plugin).
+        static constexpr unsigned ends[] = {0, 0, 0, 25, 55, 173, 278, 173, 278, 21,
+                                            0, 0, 24, 0, 0, 24, 0, 0, 25};
+        if (id == 1 || id == 2)
+            return 0;
+        if (id || !pkt.m_desc.IsTcp())
+            break;
+        if (n >= sizeof(ends) / sizeof(ends[0]) || !ends[n])
+            return 0;
+        if (payload < ends[n])
+            break;
+        if (n == 6 || n == 8)
+            return 4 * INET_PORTSTRLEN - 16;
+        return addr - 9 + ((n == 5 || n == 7) ? 2 * INET_PORTSTRLEN - 8 : 0);
     }
+    }
+    parse_err(flow.m_name + ": incompatible STF plugin and capture at flow " +
+              std::to_string(id) + " packet " + std::to_string(n + 1));
+    return 0;
+}
+#endif
 
+COLD_FUNC void CGlobalTRex::load_stf_profile(uint32_t workers) {
     m_fl.Create();
-
-    m_fl.load_from_yaml(CGlobalInfo::m_options.cfg_file,get_cores_tx());
+    m_fl.load_from_yaml(CGlobalInfo::m_options.cfg_file, workers);
+#ifdef __APPLE__
+    auto &opts = CGlobalInfo::m_options;
+    if (opts.preview.get_mac_ip_overide_mode()) {
+        for (size_t i = 0; i < global_platform_cfg_info.m_if_list.size(); ++i)
+            if (opts.m_shared_port[i])
+                parse_err("share_port requires fixed MACs; remove mac_override_by_ip from the STF profile");
+    }
+    // Check transformed lengths: IPv6 conversion and NAT can grow a template.
+    // Every flow is eligible for the optional receive-check header.
+    const unsigned mtu = global_platform_cfg_info.m_port_mtu ? global_platform_cfg_info.m_port_mtu : RTE_ETHER_MTU;
+    const unsigned extra = get_is_rx_check_mode() ? RX_CHECK_LEN : 0;
+    for (auto *rec : m_fl.m_cap_gen) {
+        if (darwin_pcap.overwrites(rec->m_info->m_name))
+            parse_err("PCAP output would overwrite STF input: " + rec->m_info->m_name);
+        auto &cap = rec->m_flow_info;
+        if (auto &program = rec->m_info->m_dpPkt) {
+            for (unsigned i = 0; i < program->m_num; ++i) {
+                const auto &rule = program->m_program[i];
+                if (rule.m_pkt_id >= cap.Size() ||
+                    rule.m_pyld_offset + 4 * rule.m_len > cap.GetPacket(rule.m_pkt_id)->m_pkt_indication.m_payload_len)
+                    parse_err("STF dyn_pyload outside packet payload in " + rec->m_info->m_name);
+            }
+        }
+        for (unsigned i = 0; i < cap.Size(); ++i) {
+            auto &pkt = cap.GetPacket(i)->m_pkt_indication;
+            const unsigned l3 = pkt.is_ipv6() ?
+                IPv6Header::DefaultSize + pkt.l3.m_ipv6->getPayloadLen() : pkt.l3.m_ipv4->getTotalLength();
+            const unsigned growth = stf_plugin_growth(pkt, *rec->m_info);
+            const unsigned outer = pkt.m_tunnel_ip_offset ? pkt.getIpOffset() - pkt.m_tunnel_ip_offset : 0;
+            if (outer && (extra || growth || pkt.m_is_ipv6_converted || CGlobalInfo::is_learn_mode()))
+                parse_err("Cannot change encapsulated STF packet lengths in " + rec->m_info->m_name);
+            const unsigned required = l3 + outer + extra + growth;
+            if (required > mtu)
+                parse_err(rec->m_info->m_name + ": packet " + std::to_string(i + 1) +
+                          " requires port_mtu of at least " + std::to_string(required));
+            if (extra && !pkt.is_ipv6() && pkt.l3.m_ipv4->getHeaderLength() + extra > 60)
+                parse_err("STF --rx-check does not fit the IPv4 options in " + rec->m_info->m_name);
+        }
+    }
+#endif
     if ( CGlobalInfo::m_options.m_active_flows>0 ) {
         m_fl.update_active_flows(CGlobalInfo::m_options.m_active_flows);
     } else if ( CGlobalInfo::m_options.m_is_lowend ) {
@@ -5644,10 +6699,7 @@ COLD_FUNC int CGlobalTRex::start_master_statefull() {
         }
         CGlobalInfo::m_options.preview.set_client_cfg_enable(true);
         m_fl.set_client_config_tuple_gen_info(&m_fl.m_yaml_info.m_tuple_gen);
-        pre_test();
     }
-
-
 
     /* verify options */
     try {
@@ -5656,6 +6708,18 @@ COLD_FUNC int CGlobalTRex::start_master_statefull() {
         std::cout << "\n*** " << e.what() << "\n\n";
         exit(-1);
     }
+}
+
+COLD_FUNC int CGlobalTRex::start_master_statefull() {
+    int i;
+    for (i=0; i<BP_MAX_CORES; i++) {
+        m_signal[i]=0;
+    }
+#ifndef __APPLE__
+    load_stf_profile(get_cores_tx());
+#endif
+    if (CGlobalInfo::m_options.preview.get_is_client_cfg_enable())
+        pre_test();
 
     float dummy_factor = 1.0 - (float) CGlobalInfo::m_options.m_dummy_count / m_max_ports;
     m_expected_pps = m_fl.get_total_pps() * dummy_factor;
@@ -5711,38 +6775,6 @@ COLD_FUNC int CGlobalTRex::start_master_statefull() {
 ////////////////////////////////////////////
 static CGlobalTRex g_trex;
 
-const static uint8_t server_rss_key[] = {
- 0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2,
- 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
- 0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4,
- 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
- 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
-
- 0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2,
- 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
- 0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4,
- 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
- 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
-};
-
-const static uint8_t client_rss_key[] = {
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0,
-
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
- 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
-
-};
-
-
-
-
 COLD_FUNC void CPhyEthIF::configure_rss_astf(bool is_client,
                                    uint16_t numer_of_queues,
                                    uint16_t skip_queue){ 
@@ -5796,10 +6828,59 @@ COLD_FUNC void CPhyEthIF::configure_rss_astf(bool is_client,
 
 
 
+#ifdef __APPLE__
+COLD_FUNC bool CPhyEthIF::configure_shared_rx() {
+    auto &opts = CGlobalInfo::m_options;
+    uint16_t workers = opts.preview.getCores();
+    DarwinMacFlow rule(opts.get_src_mac_addr(m_tvpid));
+    rule.distribute(workers, m_astf_rss);
+    m_shared_flow = rule.install(m_repid);
+    if (!m_shared_flow && m_astf_rss.key) {
+        m_astf_rss = {};
+        rule.distribute(workers, m_astf_rss);
+        m_shared_flow = rule.install(m_repid);
+    }
+    if (!m_shared_flow && workers > 1) {
+        workers = 1;
+        rule.distribute(workers, {});
+        m_shared_flow = rule.install(m_repid);
+    }
+    if (!m_shared_flow)
+        return false;
+
+    char mac[RTE_ETHER_ADDR_FMT_SIZE];
+    rte_ether_format_addr(mac, sizeof(mac), &rule.eth.hdr.dst_addr);
+    printf("Port %u: shared isolated RX dst %s, %u queues\n", m_tvpid, mac, workers);
+    if (m_astf_rss.key) {
+        opts.m_astf_hw_reta_mask[m_tvpid] = m_astf_rss.mask();
+        printf("Port %u: ASTF hardware RSS (%s, isolated flow, %u entries)\n",
+               m_tvpid, m_tvpid % 2 ? "server" : "client", rule.rss.queue_num);
+    } else if (get_mode()->is_astf_best_effort_mode()) {
+        printf("Port %u: ASTF software steering (%s)\n", m_tvpid,
+               get_mode()->get_force_sw_mode() ? "--software" : "no compatible isolated RSS rule");
+    }
+    return true;
+}
+#endif
+
 COLD_FUNC void CPhyEthIF::configure_rss(){
     trex_dpdk_rx_distro_mode_t rss_mode = 
          get_dpdk_mode()->get_rx_distro_mode();
 
+#ifdef __APPLE__
+    if (get_mode()->is_astf_best_effort_mode()) {
+        if (m_astf_rss.key && m_astf_rss.verify(m_repid)) {
+            CGlobalInfo::m_options.m_astf_hw_reta_mask[m_tvpid] = m_astf_rss.mask();
+            printf("Port %u: ASTF hardware RSS (%s, %u queues, RETA %u, verified)\n",
+                   m_tvpid, m_tvpid % 2 ? "server" : "client", m_astf_rss.workers, m_astf_rss.size);
+        } else {
+            printf("Port %u: ASTF software steering (%s)\n", m_tvpid,
+                   m_astf_rss.key ? "RSS readback failed" :
+                   get_mode()->get_force_sw_mode() ? "--software" : "no compatible RSS configuration");
+        }
+        return;
+    }
+#endif
     if ( rss_mode == ddRX_DIST_ASTF_HARDWARE_RSS ){
         CTrexDpdkParams dpdk_p;
         get_dpdk_drv_params(dpdk_p);
@@ -5822,6 +6903,22 @@ COLD_FUNC void CPhyEthIF::conf_multi_rx() {
     struct rte_eth_rss_conf *lp_rss = 
         &g_trex.m_port_cfg.m_port_conf.rx_adv_conf.rss_conf;
 
+#ifdef __APPLE__
+    // The configuration is reused across ports, including mixed pairs.
+    *lp_rss = {};
+    lp_rss->rss_hf = dev_info->flow_type_rss_offloads & DarwinAstfRss::types;
+    if (get_mode()->is_astf_best_effort_mode()) {
+        m_astf_rss.select(*dev_info, m_tvpid, get_dpdk_mode()->dp_rx_queues(), get_mode()->get_force_sw_mode());
+        lp_rss->rss_key = const_cast<uint8_t *>(m_astf_rss.key);
+        lp_rss->rss_key_len = m_astf_rss.key_size;
+        lp_rss->algorithm = m_astf_rss.algorithm;
+    } else if (lp_rss->rss_hf && hash_key_size && hash_key_size <= sizeof(server_rss_key)) {
+        lp_rss->rss_key = const_cast<uint8_t *>(server_rss_key);
+        lp_rss->rss_key_len = hash_key_size;
+    }
+    if (shared())
+        *lp_rss = {}; // Isolated rules carry their own RSS actions.
+#else
     if (dev_info->flow_type_rss_offloads){
         lp_rss->rss_hf = (dev_info->flow_type_rss_offloads & (RTE_ETH_RSS_NONFRAG_IPV4_TCP |
                          RTE_ETH_RSS_NONFRAG_IPV4_UDP |
@@ -5833,6 +6930,7 @@ COLD_FUNC void CPhyEthIF::conf_multi_rx() {
         lp_rss->rss_key = NULL;
     }
     lp_rss->rss_key_len = hash_key_size;
+#endif
 
     if (lp_rss->rss_hf)
 	g_trex.m_port_cfg.m_port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
@@ -5934,6 +7032,12 @@ COLD_FUNC void CPhyEthIF::_conf_queues(uint16_t tx_qs,
 
 
     tx_offloads |= cfg.tx_offloads.common_required;
+#ifdef __APPLE__
+    if (CGlobalInfo::m_options.preview.getChecksumOffloadEnable())
+        tx_offloads |= DEV_OFFLOAD_CAPA;
+    else
+        tx_offloads &= ~DEV_OFFLOAD_CAPA;
+#endif
 
     if ( CGlobalInfo::m_options.preview.getTsoOffloadDisable() ) {
         tx_offloads &= ~(
@@ -5943,11 +7047,38 @@ COLD_FUNC void CPhyEthIF::_conf_queues(uint16_t tx_qs,
 
     /* configure global rte_eth_conf  */
     check_offloads(dev_info, &eth_cfg);
+#ifdef __APPLE__
+    // The configuration template is reused across dissimilar ports.
+    m_watch_removal = dev_info->dev_flags && (*dev_info->dev_flags & RTE_ETH_DEV_INTR_RMV);
+    eth_cfg.intr_conf.rmv = m_watch_removal;
+    if (m_watch_removal) {
+        if (rte_eth_dev_callback_register(m_repid, RTE_ETH_EVENT_INTR_RMV, darwin_port_event,
+                                          darwin_removal_arg()) < 0)
+            port_setup_error("Cannot monitor removal of port " + std::to_string(m_tvpid));
+        darwin_check_removal(m_repid);
+    }
+    try {
+        configure(rx_qs, tx_qs, &eth_cfg);
+    } catch (...) {
+        // A failed configure can restore the old interrupt mask. Check for
+        // a recorded removal before attempting rollback on any port.
+        if (m_watch_removal)
+            darwin_check_removal(m_repid);
+        throw;
+    }
+    if (m_watch_removal)
+        darwin_check_removal(m_repid);
+#else
     configure(rx_qs, tx_qs, &eth_cfg);
+#endif
 
     if (CGlobalInfo::m_options.preview.get_defer_start_queues()) {
+#ifdef __APPLE__
+        m_defer_rx = m_defer_tx = true;
+#else
         cfg.m_rx_conf.rx_deferred_start = true;
         cfg.m_tx_conf.tx_deferred_start = true;
+#endif
     }
 
     /* configure tx que */
@@ -5965,6 +7096,15 @@ COLD_FUNC void CPhyEthIF::_conf_queues(uint16_t tx_qs,
                        &cfg.m_rx_conf,
                        get_rx_mem_pool(socket_id));
     }
+#ifdef __APPLE__
+    if (!shared() && m_astf_rss.key) {
+        int rc = m_astf_rss.install(m_repid);
+        if (rc) {
+            fprintf(stderr, "Port %u: ASTF RETA update rejected (%d); using software steering\n", m_tvpid, rc);
+            m_astf_rss = {};
+        }
+    }
+#endif
     if (rx_qs_drop_qid){
         set_rx_queue(MAIN_DPDK_RX_Q);
     }
@@ -6034,9 +7174,27 @@ COLD_FUNC void CPhyEthIF::conf_queues(void){
 }
 
 COLD_FUNC void CPhyEthIF::start_queues(void) {
-    struct rte_eth_dev_info dev_info;
-    rte_eth_dev_info_get(m_repid, &dev_info);
+    struct rte_eth_dev_info dev_info = {};
+    if (rte_eth_dev_info_get(m_repid, &dev_info))
+        port_setup_error("Cannot get queue counts for port " + std::to_string(m_repid));
 
+#ifdef __APPLE__
+    DarwinQueueStarts result;
+    auto report = [&](const char *dir, int rc) {
+        if (rc)
+            port_setup_error("Port " + std::to_string(m_tvpid) + " " + dir + " queue " +
+                             std::to_string(result.queue) + " deferred start failed (" +
+                             std::to_string(rc) + ")");
+        printf("Port %u %s queues: %u deferred, %u started with device, %u state unavailable\n",
+               m_tvpid, dir, result.deferred, result.automatic, result.unchecked);
+    };
+    if (m_defer_rx)
+        report("RX", result.run<rte_eth_rxq_info>(m_repid, dev_info.nb_rx_queues,
+                                                 rte_eth_rx_queue_info_get, rte_eth_dev_rx_queue_start));
+    if (m_defer_tx)
+        report("TX", result.run<rte_eth_txq_info>(m_repid, dev_info.nb_tx_queues,
+                                                 rte_eth_tx_queue_info_get, rte_eth_dev_tx_queue_start));
+#else
     for (int queue_id = dev_info.nb_rx_queues-1; queue_id >= 0; queue_id--) {
         struct rte_eth_rxq_info rxq_info;
         int ret = rte_eth_rx_queue_info_get(m_repid, queue_id, &rxq_info);
@@ -6080,13 +7238,38 @@ COLD_FUNC void CPhyEthIF::start_queues(void) {
             rte_exit(EXIT_FAILURE, "Port %d TX queue %d deferred start failed (%d)\n", m_repid, queue_id, ret);
         }
     }
+#endif
 }
 
 /**
  * get extended stats might fail on some drivers (i40e_vf) 
  * so wrap it another a watch 
  */
+#ifdef __APPLE__
+COLD_FUNC bool CPhyEthIF::refresh_stats(bool retry) {
+    bool rc = get_ex_drv()->get_extended_stats(this, &m_stats);
+    if (!rc && retry) {
+        for (unsigned i = 0; !rc && i < 5; ++i) {
+            delay(10);
+            rc = get_ex_drv()->get_extended_stats(this, &m_stats);
+        }
+        if (!rc && !get_is_interactive()) {
+            g_trex.m_stats_failed = true;
+            g_trex.mark_for_shutdown(CGlobalTRex::SHUTDOWN_STATS_FAILED);
+        }
+    }
+    if (!rc && stats_valid())
+        fprintf(stderr, "Cannot read statistics for port %u\n", m_tvpid);
+    m_stats_err_cnt = rc ? 0 : 1;
+    return rc;
+}
+#endif
+
 COLD_FUNC bool CPhyEthIF::get_extended_stats() {
+#ifdef __APPLE__
+    // Control clients can retry a failed read. Batch mode has no client.
+    return refresh_stats(!get_is_interactive());
+#else
     bool rc = get_ex_drv()->get_extended_stats(this, &m_stats);
     if (!rc) {
         m_stats_err_cnt++;
@@ -6097,6 +7280,7 @@ COLD_FUNC bool CPhyEthIF::get_extended_stats() {
     /* clear the counter */
     m_stats_err_cnt = 0;
     return true;
+#endif
 }
 
 
@@ -6130,6 +7314,7 @@ COLD_FUNC bool CPhyEthIF::Create(tvpid_t  tvpid,
     m_last_rx_rate      = 0.0;
     m_last_tx_rate      = 0.0;
     m_last_tx_pps       = 0.0;
+    m_last_rx_pps       = 0.0;
 
     m_port_attr    = g_trex.m_drv->create_port_attr(tvpid,repid);
 
@@ -6279,16 +7464,25 @@ HOT_FUNC static int latency_one_lcore(__attribute__((unused)) void *dummy)
     physical_thread_id_t  phy_id =rte_lcore_id();
 
     if ( lpsock->thread_phy_is_rx(phy_id) ) {
+#ifdef __APPLE__
+        g_trex.m_mg.run_probes(CGlobalInfo::m_options.m_duration,
+                               [] { return g_trex.is_marked_for_shutdown(); });
+        for (int i = 1; i <= g_trex.get_cores_tx(); ++i)
+            g_trex.m_signal[i] = 1;
+#else
         g_trex.run_in_rx_core();
+#endif
     }else{
 
         if ( lpsock->thread_phy_is_master( phy_id ) ) {
             g_trex.run_in_master();
             delay(1);
         }else{
+#ifndef __APPLE__
             delay((uint32_t)(1000.0*CGlobalInfo::m_options.m_duration));
             /* this core has stopped */
             g_trex.m_signal[ lpsock->thread_phy_to_virt( phy_id ) ]=1;
+#endif
         }
     }
     return 0;
@@ -6438,6 +7632,12 @@ COLD_FUNC void update_memory_cfg() {
     mul= mul * (float)CGlobalInfo::m_options.m_expected_portd/2.0;
     mul= mul * CGlobalInfo::m_options.m_mbuf_factor;
 
+#ifdef __APPLE__
+    for (auto count : cg->m_memory.m_mbuf) {
+        if (!std::isfinite(mul) || double(count * mul) > UINT32_MAX)
+            parse_err("Memory pool size out of range; check memory and --mbuf-factor");
+    }
+#endif
 
     CGlobalInfo::m_memory_cfg.set_pool_cache_size(RTE_MEMPOOL_CACHE_MAX_SIZE);
 
@@ -6459,6 +7659,120 @@ COLD_FUNC void update_memory_cfg() {
     }
 }
 
+#ifdef __APPLE__
+static std::vector<std::string> darwin_device_args;
+static std::map<size_t, std::string> darwin_loop_devices;
+
+// Check indexes before the shared platform mapper uses them to build its
+// fixed-size thread tables. Darwin EAL presents a single NUMA socket.
+static void check_darwin_cores(const CPlatformYamlInfo &cfg, unsigned workers) {
+    const long cpus = sysconf(_SC_NPROCESSORS_CONF);
+    const size_t pairs = cfg.m_if_list.size() / 2;
+    const size_t total = pairs * workers + BP_MASTER_AND_LATENCY;
+    if (total > BP_MAX_CORES || total > RTE_MAX_LCORE)
+        parse_err("Requested worker count exceeds TRex or EAL core capacity");
+    if (cpus <= 0)
+        parse_err("Cannot determine the number of available CPUs");
+    const auto &platform = cfg.m_platform;
+    if (!platform.m_is_exists) {
+        if (cfg.m_is_lowend ? (cfg.m_lowend_core >= cpus) : (total > size_t(cpus)))
+            parse_err("The requested cores are unavailable on this Mac");
+        return;
+    }
+    if (platform.m_dual_if.size() < pairs)
+        parse_err("platform.dual_if needs one entry per active port pair");
+    std::set<uint32_t> used;
+    auto check = [&](uint32_t id) {
+        if (id >= cpus || id >= MAX_THREADS_SUPPORTED || id >= RTE_MAX_LCORE)
+            parse_err("Thread ID is out of range: " + std::to_string(id));
+        if (!used.insert(id).second)
+            parse_err("Duplicate thread ID: " + std::to_string(id));
+    };
+    check(platform.m_master_thread);
+    check(platform.m_rx_thread);
+    for (size_t i = 0; i < pairs; ++i) {
+        const auto &pair = platform.m_dual_if[i];
+        if (pair.m_socket != 0 || pair.m_threads.size() < workers)
+            parse_err("Each macOS dual_if needs socket 0 and at least one thread ID per worker");
+        for (size_t j = 0; j < workers; ++j)
+            check(pair.m_threads[j]);
+    }
+}
+
+COLD_FUNC void check_pdev_vdev_dummy() {
+    auto &cfg = global_platform_cfg_info;
+    auto &opts = CGlobalInfo::m_options;
+    if ((get_op_mode() != OP_MODE_STL && !get_is_tcp_mode() && !get_is_stateful()) ||
+        opts.m_stack_type != "legacy" || opts.m_is_bird_enabled)
+        parse_err("macOS supports interactive STL and ASTF and batch STF and ASTF with the legacy stack");
+    if (opts.m_ezmq_ch_enabled) {
+        opts.m_emzq_ch_tcp = true;
+        auto port = opts.m_ezmq_ch_port;
+        if (!port || port == UINT16_MAX || opts.m_zmq_port == port || opts.m_zmq_port == port + 1 ||
+            cfg.m_zmq_rpc_port == port || cfg.m_zmq_rpc_port == port + 1)
+            parse_err("EMU needs two unused consecutive local ports (ezqm_ch_port)");
+    }
+    check_darwin_cores(cfg, opts.preview.getCores());
+    if (cfg.m_port_mtu && (cfg.m_port_mtu < RTE_ETHER_MIN_MTU || cfg.m_port_mtu > 9000))
+        parse_err("Unsupported port_mtu for macOS (maximum 9000)");
+    for (const auto &opt : cfg.m_ext_dpdk) {
+        if (opt.find("--base-virtaddr=") != 0 && opt.find("--log-level=") != 0)
+            parse_err("Unsupported extra macOS EAL argument: " + opt);
+    }
+    try {
+        DarwinPorts ports(cfg.m_if_list, cfg.m_dpdk_devargs, opts.preview.getCores(),
+                          cfg.m_port_mtu ? cfg.m_port_mtu : RTE_ETHER_MTU);
+        if (opts.preview.getChecksumOffloadEnable() &&
+            std::any_of(ports.names.begin(), ports.names.end(),
+                        [](const std::string &name) { return name.find("net_pcap") == 0; }))
+            throw std::invalid_argument("net_pcap lacks IPv4/TCP/UDP TX offloads required by --checksum-offload");
+        darwin_pcap = std::move(ports.pcap);
+        darwin_loop_devices = std::move(ports.loop_devices);
+        std::set<std::string> test_macs;
+        for (size_t i : ports.shared) {
+            if (opts.preview.getPromMode() || !opts.client_cfg_file.empty() ||
+                opts.m_ip_cfg[i].get_ip() || opts.m_ip_cfg[i].get_def_gw())
+                throw std::invalid_argument("share_port requires static L2 configuration without promiscuous mode");
+            auto &mac = opts.m_mac_addr[i].u.m_mac;
+            DarwinPorts::check_shared_mac(mac.src, mac.dest);
+            if (!test_macs.emplace(reinterpret_cast<char *>(mac.src), 6).second)
+                throw std::invalid_argument("Duplicate shared src_mac");
+            opts.m_shared_port[i] = true;
+        }
+        cfg.m_if_list_vdevs = std::move(ports.names);
+        darwin_device_args = std::move(ports.eal);
+    } catch (const std::invalid_argument &e) {
+        parse_err(std::string("Invalid macOS port configuration: ") + e.what());
+    }
+    // Use TRex's explicit named-port map and non-hugepage allocator on both buses.
+    opts.m_is_vdev = true;
+    opts.preview.setCloseEnable(true);
+    opts.preview.setChecksumOffloadDisable(!opts.preview.getChecksumOffloadEnable());
+    for (size_t i = 0; i < cfg.m_if_list.size(); ++i) {
+        opts.m_dummy_port_map[i] = cfg.m_if_list[i] == "dummy";
+        if (opts.m_dummy_port_map[i]) {
+            ++opts.m_dummy_count;
+            CTVPort(i).set_dummy();
+        }
+    }
+    if (opts.is_latency_enabled()) {
+        uint32_t real = 0;
+        for (size_t i = 0; i < cfg.m_if_list.size(); ++i)
+            if (!opts.m_dummy_port_map[i])
+                real |= UINT32_C(1) << i;
+        if (!(opts.m_latency_mask & real))
+            parse_err("--lm must select at least one real port");
+    }
+    if (opts.m_astf_mode == CParserOption::OP_ASTF_MODE_CLIENT_MASK) {
+        uint32_t clients = 0;
+        for (size_t i = 0; i < cfg.m_if_list.size(); i += 2)
+            if (!opts.m_dummy_port_map[i])
+                clients |= UINT32_C(1) << i;
+        if (opts.m_astf_client_mask & ~clients)
+            parse_err("--astf-client-mask selects an absent or dummy port");
+    }
+}
+#else
 COLD_FUNC void check_pdev_vdev_dummy() {
     bool found_vdev = false;
     bool found_devs_in_vdev = false;
@@ -6546,6 +7860,7 @@ COLD_FUNC void check_pdev_vdev_dummy() {
 
 }
 
+#endif
  extern "C" COLD_FUNC int eal_cpu_detected(unsigned lcore_id);
 // return mask representing available cores
 int core_mask_calc() {
@@ -6630,7 +7945,11 @@ COLD_FUNC int  update_dpdk_args(void){
 
     /* set the DPDK options */
     g_dpdk_args_num = 0;
-    #define SET_ARGS(val) { g_dpdk_args[g_dpdk_args_num++] = (char *)(val); }
+    #define SET_ARGS(val) do { \
+        if (g_dpdk_args_num >= MAX_DPDK_ARGS - 1) \
+            rte_exit(EXIT_FAILURE, "Too many EAL arguments\n"); \
+        g_dpdk_args[g_dpdk_args_num++] = (char *)(val); \
+    } while (0)
 
     SET_ARGS((char *)"xx");
     CPreviewMode *lpp=&lpop->preview;
@@ -6644,6 +7963,25 @@ COLD_FUNC int  update_dpdk_args(void){
     }
 #endif
 
+#ifdef __APPLE__
+    // Only load a native PMD explicitly named by the operator. In particular,
+    // never search the profile directory for a shared library.
+    if (lpp->get_mlx5_so_mode())
+        printf("--mlx5-so: using the statically linked mlx5 PMD\n");
+    auto driver = [&](bool enabled, const char *variable) {
+        if (!enabled) return;
+        const char *path = getenv(variable);
+        struct stat st;
+        if (!path || *path != '/' || stat(path, &st) || !S_ISREG(st.st_mode) || access(path, R_OK))
+            parse_err(std::string("Set ") + variable + " to the absolute path of a compatible Darwin DPDK PMD");
+        SET_ARGS("-d");
+        SET_ARGS(path);
+    };
+    driver(lpp->get_mlx4_so_mode(), "TREX_MLX4_PMD");
+    driver(lpp->get_mana_so_mode(), "TREX_MANA_PMD");
+    driver(lpp->get_ntacc_so_mode(), "TREX_NTACC_PMD");
+    driver(lpp->get_bnxt_so_mode(), "TREX_BNXT_PMD");
+#else
     if ( lpp->get_mana_so_mode() ){
        std::string &mana_so_str = get_mana_so_string();
        mana_so_str = "libmana-64" + std::string(g_image_postfix) + ".so";
@@ -6671,6 +8009,7 @@ COLD_FUNC int  update_dpdk_args(void){
         SET_ARGS("-d");
         SET_ARGS(mlx4_so_str.c_str());
     }
+#endif
 
     if ( lpop->m_is_lowend ) { // assign all threads to core 0
         g_cores_str[0] = '(';
@@ -6707,6 +8046,25 @@ COLD_FUNC int  update_dpdk_args(void){
     snprintf(g_master_id_str, sizeof(g_master_id_str), "%u", lpsock->get_master_phy_id());
     SET_ARGS(g_master_id_str);
 
+#ifdef __APPLE__
+    SET_ARGS("--in-memory");
+    SET_ARGS("--no-telemetry");
+    if (!lpop->prefix.empty()) {
+        if (lpop->prefix.find_first_of("/%\r\n") != std::string::npos ||
+            lpop->prefix == "." || lpop->prefix == "..")
+            parse_err("Invalid DPDK file prefix");
+        // --file-prefix is a Linux hugetlbfs option. Darwin EAL never
+        // shares memory files. Use the instance name for diagnostics.
+        g_dpdk_args[0] = const_cast<char *>(lpop->prefix.c_str());
+        printf("Instance: %s (private memory)\n", lpop->prefix.c_str());
+    }
+    for (const auto &arg : darwin_device_args)
+        SET_ARGS(arg.c_str());
+    if (!cg->m_limit_memory.empty()) {
+        SET_ARGS("-m");
+        SET_ARGS(cg->m_limit_memory.c_str());
+    }
+#else
     /* add white list */
     if ( lpop->m_is_vdev ) {
         for ( std::string &iface : cg->m_if_list ) {
@@ -6788,6 +8146,7 @@ COLD_FUNC int  update_dpdk_args(void){
         }
     }
 
+#endif
     /* dpdk extenstion */
     for (std::string &opts : cg->m_ext_dpdk) {
         SET_ARGS(opts.c_str());
@@ -6870,6 +8229,139 @@ COLD_FUNC int learn_image_postfix(char * image_name){
     return(0);
 }
 
+#ifdef __APPLE__
+// Use the upstream packet generator but address ports through the TRex
+// pointer array. CTrexDebug assumes contiguous objects and physical IDs.
+static rte_mbuf *darwin_debug_packet(uint8_t port, unsigned type, unsigned sequence) {
+    const bool v6 = type > D_PKT_TYPE_IPV6;
+    const unsigned kind = v6 ? type - D_PKT_TYPE_IPV6 : type;
+    const uint16_t proto = kind == D_PKT_TYPE_ICMP ? IPPROTO_ICMP :
+                           kind == D_PKT_TYPE_TCP ? IPPROTO_TCP : IPPROTO_UDP;
+    const auto *macs = CGlobalInfo::m_options.get_dst_src_mac_addr(port);
+    if (kind == D_PKT_TYPE_ARP) {
+        auto *m = CGlobalInfo::pktmbuf_alloc_by_port(port, 60);
+        if (!m) return nullptr;
+        auto *p = reinterpret_cast<uint8_t *>(rte_pktmbuf_append(m, 60));
+        if (!p) {
+            rte_pktmbuf_free(m);
+            return nullptr;
+        }
+        memset(p, 0, 60);
+        CTestPktGen::create_arp_req(p, 0x01020304, 0x05060708,
+                                    CGlobalInfo::m_options.get_src_mac_addr(port), port);
+        return m;
+    }
+    int len;
+    std::unique_ptr<char, decltype(&free)> raw(CTestPktGen::create_test_pkt(
+        v6 ? RTE_ETHER_TYPE_IPV6 : RTE_ETHER_TYPE_IPV4, proto, 254,
+        FLOW_STAT_PAYLOAD_IP_ID, 0, 1000, len), free);
+    if (!raw) return nullptr;
+    auto *m = CGlobalInfo::pktmbuf_alloc_by_port(port, len);
+    if (!m) return nullptr;
+    auto *p = reinterpret_cast<uint8_t *>(rte_pktmbuf_append(m, len));
+    if (!p) {
+        rte_pktmbuf_free(m);
+        return nullptr;
+    }
+    memcpy(p, raw.get(), len);
+    memcpy(p, macs, 12);
+    auto *ip4 = reinterpret_cast<rte_ipv4_hdr *>(p + 14);
+    auto *ip6 = reinterpret_cast<rte_ipv6_hdr *>(p + 14);
+    auto *l4 = p + 14 + (v6 ? 40 : 20);
+    if (kind == D_PKT_TYPE_RSS_TEST) {
+        ip4->src_addr = htonl(sequence + 5);
+        ip4->dst_addr = htonl(sequence + 1);
+        ip4->hdr_checksum = 0;
+        ip4->hdr_checksum = rte_ipv4_cksum(ip4);
+    }
+    if (proto == IPPROTO_ICMP && v6) {
+        ip6->proto = IPPROTO_ICMPV6;
+        l4[0] = 128; // Echo request
+        l4[2] = l4[3] = 0;
+        const uint16_t sum = rte_ipv6_udptcp_cksum(ip6, l4);
+        memcpy(l4 + 2, &sum, sizeof(sum));
+    } else if (proto != IPPROTO_ICMP) {
+        if (proto == IPPROTO_UDP)
+            reinterpret_cast<rte_udp_hdr *>(l4)->dgram_len = htons(len - (l4 - p));
+        auto *checksum = l4 + (proto == IPPROTO_UDP ? 6 : 16);
+        checksum[0] = checksum[1] = 0;
+        const uint16_t sum = v6 ? rte_ipv6_udptcp_cksum(ip6, l4) : rte_ipv4_udptcp_cksum(ip4, l4);
+        memcpy(checksum, &sum, sizeof(sum));
+    }
+    return m;
+}
+
+static bool darwin_debug_packets(unsigned type) {
+    CTrexDpdkParams params;
+    get_dpdk_drv_params(params);
+    const unsigned queues = params.get_total_rx_queues();
+    for (int i = 0; i < g_trex.m_max_ports; ++i) {
+        auto *port = g_trex.m_ports[i];
+        if (port->is_dummy()) continue;
+        if (i < 2 && !port->get_port_attr()->is_link_up()) {
+            fprintf(stderr, "Debug port %d link is down; check the peer and link wait (-w)\n", i);
+            return false;
+        }
+        if (port->shared() && !port->configure_shared_rx()) {
+            fprintf(stderr, "Cannot install isolated ingress rule for port %d\n", i);
+            return false;
+        }
+    }
+    unsigned sent = 0, received = 0;
+    // Preserve the upstream diagnostic's first-pair send counts. Drain
+    // every configured queue, including queues on other receive ports.
+    for (int i = 0; i < 2; ++i) {
+        auto *port = g_trex.m_ports[i];
+        if (port->is_dummy()) continue;
+        unsigned count = type == D_PKT_TYPE_RSS_TEST ? (sent ? 0 : 50) : (i ? 1 : 2);
+        for (unsigned j = 0; j < count; ++j) {
+            auto *m = darwin_debug_packet(i, type, j);
+            if (!m) return false;
+            if (j == 0) {
+                printf("Sending packet: port %d type %u\n", i, type);
+                rte_pktmbuf_dump(stdout, m, 64);
+            }
+            if (port->tx_burst(0, &m, 1) != 1) {
+                rte_pktmbuf_free(m);
+                fprintf(stderr, "Debug transmission failed on port %d\n", i);
+                return false;
+            }
+            ++sent;
+        }
+    }
+    const double deadline = now_sec() + 1;
+    do {
+        for (int i = 0; i < g_trex.m_max_ports; ++i) {
+            auto *port = g_trex.m_ports[i];
+            if (port->is_dummy()) continue;
+            for (unsigned q = 0; q < queues; ++q) {
+                rte_mbuf *rx[64];
+                const unsigned n = port->rx_burst(q, rx, 64);
+                for (unsigned j = 0; j < n; ++j) {
+                    if (received < 64) {
+                        printf("Received packet: port %d queue %u\n", i, q);
+                        rte_pktmbuf_dump(stdout, rx[j], rx[j]->pkt_len);
+                    }
+                    rte_pktmbuf_free(rx[j]);
+                    ++received;
+                }
+            }
+        }
+        if (received >= sent || g_trex.is_marked_for_shutdown()) break;
+        rte_delay_us(100);
+    } while (now_sec() < deadline);
+    printf("Debug packets: %u sent, %u received, %u RX queues per port\n", sent, received, queues);
+    return sent != 0;
+}
+
+[[noreturn]] static void darwin_setup_failed(const std::exception &error) {
+    g_trex.stop_ports();
+    if (!CGlobalInfo::m_options.preview.get_is_termio_disabled())
+        utl_termio_reset();
+    rte_exit(EXIT_FAILURE, "TRex setup failed: %s\n", error.what());
+}
+#endif
+
 COLD_FUNC int main_test(int argc , char * argv[]){
 
     learn_image_postfix(argv[0]);
@@ -6893,6 +8385,12 @@ COLD_FUNC int main_test(int argc , char * argv[]){
         exit(-1);
     }
 
+#ifdef __APPLE__
+    if (darwin_check_config || !isatty(STDIN_FILENO) || po->preview.get_no_keyboard()) {
+        po->preview.set_termio_disabled(true);
+        po->preview.set_no_keyboard(true);
+    }
+#endif
     if (!po->preview.get_is_termio_disabled()) {
         utl_termio_init();
     }
@@ -6932,11 +8430,95 @@ COLD_FUNC int main_test(int argc , char * argv[]){
     if (update_dpdk_args() < 0) {
         return -1;
     }
+#ifdef __APPLE__
+    // Native STF parsing is side-effect free with respect to the ports.
+    // Retain the parsed templates so no file is reopened after validation.
+    // The latency manager always looks up the first client on each pair,
+    // including runs without -l. Diagnose missing groups before opening ports.
+    auto check_client_groups = [&](uint32_t first, uint32_t offset) {
+        if (!po->preview.get_is_client_cfg_enable())
+            return;
+        for (unsigned pair = 0; pair < po->get_expected_dual_ports(); ++pair) {
+            const uint32_t ip = first + pair * offset;
+            if (!g_trex.m_fl.m_client_config_info.lookup(ip))
+                parse_err("No --client-cfg group for " + ip_to_str(ip) + " on port pair " + std::to_string(pair));
+        }
+    };
+    if (get_is_stateful()) {
+        g_trex.load_stf_profile(po->get_number_of_dp_cores_needed());
+        auto &clients = g_trex.m_fl.m_yaml_info.m_tuple_gen.m_client_pool.front();
+        check_client_groups(clients.get_ip_start(), clients.getDualMask());
+        if (po->preview.getOnlyLatency() && !po->m_duration)
+            po->m_duration = g_trex.m_fl.m_yaml_info.m_duration_sec;
+    }
+    if (get_op_mode() == OP_MODE_ASTF_BATCH) {
+        if (!po->client_cfg_file.empty()) {
+            try {
+                g_trex.m_fl.load_client_config_file(po->client_cfg_file);
+                po->preview.set_client_cfg_enable(true);
+                po->verify();
+            } catch (const std::exception &e) {
+                parse_err(std::string("Invalid ASTF client configuration: ") + e.what());
+            }
+        }
+        // Never execute a Python profile during inspection. At startup the
+        // launcher supplies its exported JSON via an anonymous descriptor.
+        const auto dot = po->cfg_file.rfind('.');
+        const auto ext = dot == std::string::npos ? "" : po->cfg_file.substr(dot);
+        if (darwin_check_config && ext == ".py") {
+            printf("ASTF Python profile: skipped (no code executed)\n");
+        } else {
+            if (darwin_check_config && ext != ".json")
+                parse_err("Expected a .py or .json ASTF profile");
+            CAstfDB *db = CAstfDB::instance();
+            if (!db->parse_file(po->cfg_file))
+                parse_err("Cannot load ASTF JSON profile " + po->cfg_file);
+            po->m_astf_best_effort_mode = po->preview.getCores() > 1;
+            auto err = db->verify_data(po->get_number_of_dp_cores_needed());
+            if (err.is_error())
+                parse_err(err.description());
+            if (po->preview.get_is_client_cfg_enable()) {
+                CTcpLatency lat;
+                db->get_latency_params(lat);
+                check_client_groups(lat.get_c_ip(), lat.get_mask());
+            }
+        }
+    }
+    if (darwin_check_config) {
+        const auto &ports = global_platform_cfg_info.m_if_list_vdevs;
+        printf("Offline configuration: no devices opened\n");
+        printf("Mode: %s\n", get_is_stateful() ? "STF batch" :
+               get_op_mode() == OP_MODE_ASTF_BATCH ? "ASTF batch" : get_is_tcp_mode() ? "ASTF" : "STL");
+        if (get_is_interactive())
+            printf("Control: 127.0.0.1:%u and %u\n", global_platform_cfg_info.m_zmq_rpc_port,
+                   po->preview.get_zmq_publish_enable() ? po->m_zmq_port : 0);
+        if (po->m_ezmq_ch_enabled)
+            printf("EMU: 127.0.0.1:%u and %u\n", po->m_ezmq_ch_port, po->m_ezmq_ch_port + 1);
+        if (po->m_debug_pkt_proto)
+            printf("Debug packet type: %u (no traffic scheduler)\n", po->m_debug_pkt_proto);
+        if (darwin_pcap.writes_files())
+            printf("PCAP: TX files will be created or truncated at startup\n");
+        printf("TX checksums: %s; queue start: %s; scheduler: %s\n",
+               po->preview.getChecksumOffloadEnable() ? "hardware required" : "software",
+               po->preview.get_defer_start_queues() ? "deferred where supported" : "normal",
+               po->preview.get_rt_prio_mode() ? "SCHED_FIFO" : "normal");
+        if (get_is_tcp_mode() && po->preview.getCores() > 1)
+            printf("ASTF steering: %s\n", get_mode()->get_force_sw_mode() ? "software" : "auto (probe at start)");
+        for (size_t i = 0; i < ports.size(); ++i)
+            printf("Port %zu: %s\n", i, ports[i].c_str());
+        printf("EAL:");
+        for (int i = 1; i < g_dpdk_args_num; ++i)
+            printf(" %s", g_dpdk_args[i]);
+        printf("\n");
+        return 0;
+    }
+#endif
 
     if ( po->preview.getVMode() == 0  ) {
         rte_log_set_global_level(1);
     }
 
+#ifndef __APPLE__
     uid_t uid;
     uid = geteuid ();
     if ( uid != 0 ) {
@@ -6945,6 +8527,7 @@ COLD_FUNC int main_test(int argc , char * argv[]){
         printf("try 'sudo' %s \n",argv[0]);
         return (-1);
     }
+#endif
 
     if ( get_is_tcp_mode() ){
 
@@ -6986,15 +8569,38 @@ COLD_FUNC int main_test(int argc , char * argv[]){
     CPU_SET(CGlobalInfo::m_socket.get_master_phy_id(), &mask);
     pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
 
+#ifdef __APPLE__
+    // Keep the watch active from probe through bus cleanup. EAL copies each
+    // canonical PCI name; devargs and logical port indices are not device IDs.
+    for (const auto &name : global_platform_cfg_info.m_if_list_vdevs) {
+        if (name.find(':') != std::string::npos &&
+            rte_dev_event_callback_register(name.c_str(), trex_device_event, darwin_removal_arg()) < 0) {
+            fprintf(stderr, "Cannot monitor removal of %s\n", name.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+    const mode_t saved_mask = darwin_pcap.writes_files() ? umask(0077) : 0;
+#endif
     ret = rte_eal_init(g_dpdk_args_num, (char **)g_dpdk_args);
+#ifdef __APPLE__
+    if (darwin_pcap.writes_files())
+        umask(saved_mask);
+#endif
     if (ret < 0){
+#ifdef __APPLE__
+        rte_exit(EXIT_FAILURE, "DPDK initialization failed: %s\n", rte_strerror(rte_errno));
+#else
         printf(" You might need to run ./trex-cfg  once  \n");
         rte_exit(EXIT_FAILURE, "Invalid EAL arguments\n");
+#endif
     }
     if (get_op_mode() == OP_MODE_DUMP_INTERFACES) {
         dump_interfaces_info();
         exit(0);
     }
+#ifdef __APPLE__
+    trex_register_mbuf_fields();
+#endif
     reorder_dpdk_ports();
     set_driver();
 
@@ -7023,9 +8629,18 @@ COLD_FUNC int main_test(int argc , char * argv[]){
         return ( sim_load_list_of_cap_files(&CGlobalInfo::m_options) );
     }
 
+#ifdef __APPLE__
+    try {
+        if (!g_trex.Create())
+            throw TrexException("Cannot initialize TRex");
+    } catch (const std::exception &e) {
+        darwin_setup_failed(e);
+    }
+#else
     if ( !g_trex.Create() ){
         exit(1);
     }
+#endif
 
     if (po->preview.get_is_rx_check_enable() &&  (po->m_rx_check_sample< get_min_sample_rate()) ) {
         po->m_rx_check_sample = get_min_sample_rate();
@@ -7041,6 +8656,14 @@ COLD_FUNC int main_test(int argc , char * argv[]){
 
     // For unit testing of HW rules and queues configuration. Just send some packets and exit.
     if (CGlobalInfo::m_options.m_debug_pkt_proto != 0) {
+#ifdef __APPLE__
+        const bool sent = darwin_debug_packets(po->m_debug_pkt_proto);
+        g_trex.stop_ports();
+        g_trex.Delete();
+        if (!po->preview.get_is_termio_disabled())
+            utl_termio_reset();
+        return rte_eal_cleanup() == 0 && sent && !g_trex.m_port_stop_failed ? EXIT_SUCCESS : EXIT_FAILURE;
+#else
         CTrexDpdkParams dpdk_p;
         get_dpdk_drv_params(dpdk_p);
         CTrexDebug debug = CTrexDebug(g_trex.m_ports[0], g_trex.m_max_ports
@@ -7086,12 +8709,37 @@ COLD_FUNC int main_test(int argc , char * argv[]){
             ret = debug.test_send(CGlobalInfo::m_options.m_debug_pkt_proto);
             exit(ret);
         }
+#endif
     }
 
-    // in case of client config, we already run pretest
-    if (! CGlobalInfo::m_options.preview.get_is_client_cfg_enable()) {
-        g_trex.pre_test();
+#ifdef __APPLE__
+    try {
+#endif
+        // Client configurations already ran pretest during batch setup.
+        if (!CGlobalInfo::m_options.preview.get_is_client_cfg_enable())
+            g_trex.pre_test();
+#ifdef __APPLE__
+        // Require a complete pre-test baseline before enabling ingress.
+        g_trex.require_stats();
+        // Build the shared template database on Darwin's single socket
+        // before enabling ingress. The per-worker tuples need the final
+        // steering decision, including any fallback on isolated ports.
+        bool batch = get_op_mode() == OP_MODE_ASTF_BATCH;
+        if (batch && !CAstfDB::instance()->get_db_ro(0))
+            throw TrexException("Cannot build ASTF template database");
+        for (int i = 0; i < g_trex.m_max_ports; ++i) {
+            auto *port = g_trex.m_ports[i];
+            if (port->shared() && !port->configure_shared_rx())
+                throw TrexException("Cannot install isolated ingress rule for port " + std::to_string(i));
+        }
+        if (batch) {
+            for (auto *worker : g_trex.m_fl.m_threads_info)
+                worker->load_tcp_profile();
+        }
+    } catch (const std::exception &e) {
+        darwin_setup_failed(e);
     }
+#endif
 
     // after doing all needed ARP resolution, we need to flush queues, and stop our drop queue
     g_trex.device_rx_queue_flush();
@@ -7100,12 +8748,35 @@ COLD_FUNC int main_test(int argc , char * argv[]){
         _if->stop_rx_drop_queue();
     }
 
+#ifdef __APPLE__
+    if (po->m_latency_prev || po->preview.getOnlyLatency()) {
+        g_trex.direct_probes(true);
+        if (po->m_latency_prev) {
+            printf("Starting warm up phase for %u sec\n", po->m_latency_prev);
+            fflush(stdout);
+            g_trex.m_mg.run_probes(po->m_latency_prev, [] { return g_trex.is_marked_for_shutdown(); });
+            printf("Warm-up %s: %" PRIu64 " probes sent\n",
+                   g_trex.is_marked_for_shutdown() ? "interrupted" : "complete", g_trex.m_mg.get_total_pkt());
+            g_trex.m_mg.reset();
+            for (int i = 0; i < g_trex.m_max_ports; ++i) {
+                CPreTestStats base{};
+                g_trex.m_ports[i]->set_ignore_stats_base(base);
+            }
+            g_trex.direct_probes(po->preview.getOnlyLatency());
+        }
+    }
+    // A cancelled batch must not start its profile. Interactive mode still
+    // needs its normal RX core to initialize the stack and process shutdown.
+    const bool cancelled_batch = !get_is_interactive() && g_trex.is_marked_for_shutdown();
+    auto entry = po->preview.getOnlyLatency() || cancelled_batch ?
+                 latency_one_lcore : slave_one_lcore;
+#else
     if ( CGlobalInfo::m_options.is_latency_enabled()
          && (CGlobalInfo::m_options.m_latency_prev > 0)) {
         uint32_t pkts = CGlobalInfo::m_options.m_latency_prev *
             CGlobalInfo::m_options.m_latency_rate;
         printf("Starting warm up phase for %d sec\n",CGlobalInfo::m_options.m_latency_prev);
-        g_trex.m_mg.start(pkts, NULL);
+        g_trex.m_mg.start(pkts, false);
         delay(CGlobalInfo::m_options.m_latency_prev* 1000);
         printf("Finished \n");
         g_trex.m_mg.reset();
@@ -7127,20 +8798,32 @@ COLD_FUNC int main_test(int argc , char * argv[]){
         g_trex.stop_master();
         return (0);
     }
-    rte_eal_mp_remote_launch(slave_one_lcore, NULL, CALL_MAIN);
+    auto entry = slave_one_lcore;
+#endif
+    if (rte_eal_mp_remote_launch(entry, NULL, CALL_MAIN) != 0) {
+        g_trex.stop_ports();
+        rte_exit(EXIT_FAILURE, "Cannot launch TRex workers\n");
+    }
     RTE_LCORE_FOREACH_WORKER(lcore_id) {
         if (rte_eal_wait_lcore(lcore_id) < 0)
             return -1;
     }
 
+#ifndef __APPLE__
     g_trex.stop_master();
+#endif
     g_trex.Delete();
     
     if (!CGlobalInfo::m_options.preview.get_is_termio_disabled()) {
         utl_termio_reset();
     }
 
+#ifdef __APPLE__
+    return rte_eal_cleanup() == 0 && !g_trex.m_port_stop_failed && !g_trex.m_stats_failed ?
+           EXIT_SUCCESS : EXIT_FAILURE;
+#else
     return (0);
+#endif
 }
 
 #define SYNC_DELAY_MS   10
@@ -7197,14 +8880,17 @@ COLD_FUNC void set_driver() {
                 struct rte_eth_conf dev_conf = {};
                 rte_eth_dev_configure(ctvport.get_repid(), 0, 0, &dev_conf);
             }
-            rte_eth_dev_info_get(ctvport.get_repid(), &dev_info);
+            if (rte_eth_dev_info_get(ctvport.get_repid(), &dev_info) != 0)
+                rte_exit(EXIT_FAILURE, "Cannot query device on port %d\n", i);
+#ifdef __APPLE__
+            if (CGlobalInfo::m_options.preview.getChecksumOffloadEnable() &&
+                (dev_info.tx_offload_capa & DEV_OFFLOAD_CAPA) != DEV_OFFLOAD_CAPA)
+                rte_exit(EXIT_FAILURE, "Port %d (%s) lacks IPv4/TCP/UDP TX offloads required by --checksum-offload\n",
+                         i, dev_info.driver_name);
+#endif
+            if (!CTRexExtendedDriverDb::Ins()->is_driver_exists(dev_info.driver_name))
+                rte_exit(EXIT_FAILURE, "Unsupported driver %s on port %d\n", dev_info.driver_name, i);
         }
-    }
-
-    if ( !CTRexExtendedDriverDb::Ins()->is_driver_exists(dev_info.driver_name) ){
-        printf("\nError: driver %s is not supported. Please consult the documentation for a list of supported drivers\n"
-               ,dev_info.driver_name);
-        exit(1);
     }
 
     CTRexExtendedDriverDb::Ins()->set_driver_name(dev_info.driver_name);
@@ -7213,6 +8899,10 @@ COLD_FUNC void set_driver() {
         CTRexExtendedDriverDb::Ins()->create_dummy();
     }
 
+#ifdef __APPLE__
+    // Never infer hardware offload support for all ports from the last port.
+    return;
+#endif
     bool cs_offload=false;
     CPreviewMode * lp=&CGlobalInfo::m_options.preview;
 
@@ -7334,6 +9024,9 @@ COLD_FUNC void reorder_dpdk_ports() {
         }
     }
 
+#ifdef __APPLE__
+    rte_exit(EXIT_FAILURE, "macOS requires an explicit device map\n");
+#else
     #define BUF_MAX 200
     char buf[BUF_MAX];
     dpdk_input_args_t  dpdk_scan;
@@ -7365,6 +9058,7 @@ COLD_FUNC void reorder_dpdk_ports() {
         port_map.dump(stdout);
         lp->Dump(stdout);
     }
+#endif
 }
 
 
@@ -7411,11 +9105,23 @@ struct rte_mbuf *  rte_mbuf_convert_to_one_seg(struct rte_mbuf *m){
  *
  **********************************************************/
 COLD_FUNC int TrexDpdkPlatformApi::get_xstats_values(uint8_t port_id, xstats_values_t &xstats_values) const {
-    return g_trex.m_ports[port_id]->get_port_attr()->get_xstats_values(xstats_values);
+    auto *port = g_trex.m_ports[port_id];
+    int ret = port->get_port_attr()->get_xstats_values(xstats_values);
+#ifdef __APPLE__
+    if (ret == 0)
+        port->tx_stats().append(xstats_values);
+#endif
+    return ret;
 }
 
 COLD_FUNC int TrexDpdkPlatformApi::get_xstats_names(uint8_t port_id, xstats_names_t &xstats_names) const {
-    return g_trex.m_ports[port_id]->get_port_attr()->get_xstats_names(xstats_names);
+    auto *port = g_trex.m_ports[port_id];
+    int ret = port->get_port_attr()->get_xstats_names(xstats_names);
+#ifdef __APPLE__
+    if (ret == 0)
+        port->tx_stats().append(xstats_names);
+#endif
+    return ret;
 }
 
 COLD_FUNC void TrexDpdkPlatformApi::global_stats_to_json(Json::Value &output) const {
@@ -7450,7 +9156,7 @@ COLD_FUNC void TrexDpdkPlatformApi::get_port_info(uint8_t port_id, intf_info_st 
     if ( g_trex.m_ports[port_id]->is_dummy() ) {
         info.driver_name = "Dummy";
     } else {
-        info.driver_name = CTRexExtendedDriverDb::Ins()->get_driver_name();
+        info.driver_name = g_trex.m_ports[port_id]->get_port_attr()->get_dev_info()->driver_name;
     }
 
     /* mac INFO */
@@ -7463,6 +9169,10 @@ COLD_FUNC void TrexDpdkPlatformApi::get_port_info(uint8_t port_id, intf_info_st 
 
     info.numa_node = g_trex.m_ports[port_id]->get_port_attr()->get_numa();
     info.pci_addr = g_trex.m_ports[port_id]->get_port_attr()->get_pci_addr();
+#ifdef __APPLE__
+    const auto loop = darwin_loop_devices.find(port_id);
+    info.loop_device = loop == darwin_loop_devices.end() ? "" : loop->second;
+#endif
 }
 
 COLD_FUNC void TrexDpdkPlatformApi::publish_async_data_now(uint32_t key,
@@ -7693,11 +9403,6 @@ static void restore_segfault_handler(int signum) {
  * @param signum
  */
 static void trex_termination_handler(int signum) {
-    std::stringstream ss;
-
-    /* be sure that this was given on the main process */
-    assert(rte_eal_process_type() == RTE_PROC_PRIMARY);
-
     switch (signum) {
     case SIGINT:
         g_trex.mark_for_shutdown(CGlobalTRex::SHUTDOWN_SIGINT);
@@ -7709,7 +9414,8 @@ static void trex_termination_handler(int signum) {
 
     case SIGSEGV:
     case SIGILL:
-    case SIGFPE:
+    case SIGFPE: {
+        std::stringstream ss;
         std::string Backtrace(int skip = 1); // @trex_watchdog.cpp
 
         ss << "Error: signal " << signum << ":";
@@ -7718,6 +9424,7 @@ static void trex_termination_handler(int signum) {
 
         restore_segfault_handler(signum);
         break;
+    }
 
     default:
         assert(0);
@@ -7735,7 +9442,9 @@ void CGlobalTRex::register_signals() {
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, SIGINT);
     sigaddset(&action.sa_mask, SIGTERM);
+#ifndef __APPLE__
     sigaddset(&action.sa_mask, SIGSEGV);
+#endif
     sigaddset(&action.sa_mask, SIGILL);
     sigaddset(&action.sa_mask, SIGFPE);
 
@@ -7745,7 +9454,10 @@ void CGlobalTRex::register_signals() {
     /* register */
     sigaction(SIGINT,  &action, NULL);
     sigaction(SIGTERM, &action, NULL);
+#ifndef __APPLE__
+    // Darwin's PCI bus owns SIGSEGV and SIGBUS after mapping a device.
     sigaction(SIGSEGV, &action, NULL);
+#endif
     sigaction(SIGILL,  &action, NULL);
     sigaction(SIGFPE,  &action, NULL);
 }
@@ -7807,6 +9519,47 @@ COLD_FUNC int CGlobalTRex::run_in_master() {
 }
 
 
+#ifdef __APPLE__
+// STF rewrites addresses and transport ports on a private, contiguous copy
+// of each template. Use IP lengths to exclude Ethernet padding. Do this
+// before rx-check inserts its IP options (the transport length is unchanged).
+static inline void stf_checksums(rte_mbuf *m, CPacketIndication &pkt) {
+    auto *ip = rte_pktmbuf_mtod_offset(m, uint8_t *, pkt.getFastIpOffsetFast());
+    auto *l4 = rte_pktmbuf_mtod_offset(m, uint8_t *, pkt.getFastTcpOffset());
+    auto *tcp = reinterpret_cast<rte_tcp_hdr *>(l4);
+    auto *udp = reinterpret_cast<rte_udp_hdr *>(l4);
+    const bool is_tcp = pkt.m_desc.IsTcp();
+    if (is_tcp)
+        tcp->cksum = 0;
+    else
+        udp->dgram_cksum = 0;
+    uint16_t csum;
+    // The bundled SIP capture includes bytes beyond the UDP datagram
+    // inside the IP payload. DPDK takes its pseudo-header length from IP.
+    if (pkt.is_ipv6()) {
+        auto *ip6 = reinterpret_cast<rte_ipv6_hdr *>(ip);
+        const auto length = ip6->payload_len;
+        if (!is_tcp)
+            ip6->payload_len = udp->dgram_len;
+        csum = rte_ipv6_udptcp_cksum(ip6, l4);
+        ip6->payload_len = length;
+    } else {
+        auto *ip4 = reinterpret_cast<rte_ipv4_hdr *>(ip);
+        const auto length = ip4->total_length;
+        if (!is_tcp)
+            ip4->total_length = rte_cpu_to_be_16(rte_ipv4_hdr_len(ip4) + rte_be_to_cpu_16(udp->dgram_len));
+        csum = rte_ipv4_udptcp_cksum(ip4, l4);
+        ip4->total_length = length;
+        ip4->hdr_checksum = 0;
+        ip4->hdr_checksum = rte_ipv4_cksum(ip4);
+    }
+    if (is_tcp)
+        tcp->cksum = csum;
+    else
+        udp->dgram_cksum = csum;
+}
+#endif
+
 HOT_FUNC  int CCoreEthIF::send_node(CGenNode * node) {
 
 
@@ -7818,6 +9571,10 @@ HOT_FUNC  int CCoreEthIF::send_node(CGenNode * node) {
     bool            single_port;
 
     dir         = node->cur_interface_dir();
+    if (unlikely(!m)) {
+        ++m_stats[dir].m_tx_alloc_error;
+        return 0;
+    }
     odir  = dir;
     single_port = (node->get_is_all_flow_from_same_dir() && CGlobalInfo::m_options.preview.get_mac_ip_overide_mode());
 
@@ -7854,11 +9611,6 @@ HOT_FUNC  int CCoreEthIF::send_node(CGenNode * node) {
     CCorePerPort *lp_port = &m_ports[dir];
     CVirtualIFPerSideStats *lp_stats = &m_stats[dir];
 
-    if (unlikely(m==0)) {
-        lp_stats->m_tx_alloc_error++;
-        return(0);
-    }
-
     /* update mac addr dest/src 12 bytes */
     uint8_t *p   = rte_pktmbuf_mtod(m, uint8_t*);
     uint8_t p_id = lp_port->m_port->get_tvpid();
@@ -7877,17 +9629,33 @@ HOT_FUNC  int CCoreEthIF::send_node(CGenNode * node) {
         handle_slowpath_features(node, m, p, odir);
     }
 
+#ifdef __APPLE__
+    // The hardware path needs the pseudo-header produced by update_pkt_info,
+    // not a completed transport checksum. RX-check adds IP options which
+    // are not universally offloadable.
+    if (!CGlobalInfo::m_options.preview.getChecksumOffloadEnable() || node->is_rx_check_enabled()) {
+        m->ol_flags &= ~(RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_L4_MASK);
+        stf_checksums(m, lp->m_pkt_indication);
+    }
+#endif
 
     if ( unlikely( node->is_rx_check_enabled() ) ) {
+        if (unlikely(!lp->do_generate_new_mbuf_rxcheck(m, node, single_port))) {
+            ++lp_stats->m_tx_drop;
+            rte_pktmbuf_free(m);
+            return 0;
+        }
         lp_stats->m_tx_rx_check_pkt++;
-        lp->do_generate_new_mbuf_rxcheck(m, node, single_port);
         lp_stats->m_template.inc_template( node->get_template_id( ));
     }
 
-    /*printf("send packet -- \n");
-    if (dir == 0 ){
-        utl_rte_pktmbuf_dump_k12(stdout,m);
-    }*/
+#ifdef __APPLE__
+    if (unlikely(m->ol_flags & RTE_MBUF_F_TX_VLAN) && rte_vlan_insert(&m) != 0) {
+        ++lp_stats->m_tx_drop;
+        rte_pktmbuf_free(m);
+        return 0;
+    }
+#endif
 
     /* send the packet */
     send_pkt(lp_port,m,lp_stats);

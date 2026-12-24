@@ -1,5 +1,6 @@
+from ipaddress import ip_address, ip_network
+from itertools import chain
 import re
-import socket, struct
 
 # cfg must include a dummy router id in case bird running with no interfaces
 # also must include device protocol for scanning new connections
@@ -15,8 +16,10 @@ class BirdCFGCreator:
         This class is used to create bird.conf file. Able to read a given config or using a default one, add/remove routes/routes protocols.
         And finally create the wanted config file. 
     '''
-    # The name of the static protocol where the routes will beadded
-    stat_name = "bird_cfg_routes"  
+    # Each BIRD static protocol has a single address family. Keep the
+    # original IPv4 name for existing configurations and export filters.
+    stat_name = "bird_cfg_routes"
+    stat_name6 = "bird_cfg_routes6"
 
     def __init__(self, cfg_string = DEFAULT_CFG):
         '''
@@ -34,6 +37,7 @@ class BirdCFGCreator:
 
         self.protocols = {}           # map every protocol to it's names and data
                                       # i.e: {protocol: {name1: {from_conf: True, data: "some data"}}}
+        self._static_ends = {}
         self._init_protocols_dict()
 
     def add_protocol(self, protocol, name, data, from_conf = False):
@@ -59,7 +63,7 @@ class BirdCFGCreator:
             :raises:
                 + :exc:`Exception` - in case trying to add an existing protocol or static one with BirdCFGCreator name.
         '''
-        if protocol == 'static' and name == BirdCFGCreator.stat_name:
+        if protocol == 'static' and self._is_api_static_protocol(name) and not from_conf:
             raise Exception('Protocol %s named: "%s" is saved for BirdCFGCreator!' % (protocol, name))
         if protocol in self.protocols.keys():
             if name in self.protocols[protocol]:
@@ -85,7 +89,7 @@ class BirdCFGCreator:
                 + :exc:`Exception` - in case protocol was not added before or it is part of the original bird.cfg.
         '''
         if protocol in self.protocols.keys() and name in self.protocols[protocol]:
-            if self.protocols[protocol][name][from_conf]:
+            if self.protocols[protocol][name]['from_conf']:
                 raise Exception('cannot delete %s protocol named "%s", it is from conf file' % (protocol, name))
             del self.protocols[protocol][name]
             if self.protocols[protocol] == {}:
@@ -123,19 +127,19 @@ class BirdCFGCreator:
 
     def add_many_routes(self, start_ip, total_routes, next_hop, jump = 1):
         """
-            Adding many simple routes to our future cfg. The function iterates from "start_ip" incrementing by "jump" with "total_routes" 
+            Add IPv4 /32 or IPv6 /128 host routes, starting at start_ip.
             
             :Parameters:
                 start_ip: string
                     First ip to start to start counting from i.e: 1.1.1.2
                 
-                total_routes: string
+                total_routes: int
                     Total number of routes to add
                 
                 next_hop: string
                     The next hop that will be in each route
 
-                jump: string
+                jump: int
                     The amount of ip addresses to jump from each route
         """
         for dst, from_str in self._generate_ips(start_ip, total_routes, next_hop, jump):
@@ -152,62 +156,60 @@ class BirdCFGCreator:
                 next_hop: string
                     Next hop to get the dst_cidr. This is an optional argument, in case it was not provided it will remove every route with dst_cidr.
         '''
-        wanted_route = Route(dst_cidr, next_hop)
-        if next_hop is None:
-            # remove only by dst ip
-            results = [r for r in self.routes if r.dst_cidr == wanted_route.dst_cidr]
-            results.extend([r for r in self.extended_routes if r.dst_cidr == wanted_route.dst_cidr])
-        else:
-            results = [r for r in self.routes if r == wanted_route]
-            results.extend([r for r in self.extended_routes if r == wanted_route])
-        if len(results) == 0:
+        removed = False
+        for routes, route_type in ((self.routes, Route), (self.extended_routes, ExtRoute)):
+            wanted = route_type(dst_cidr, next_hop or '')
+            count = len(routes)
+            routes[:] = [r for r in routes if r.dst_cidr != wanted.dst_cidr or
+                         (next_hop is not None and r.next_hop != wanted.next_hop)]
+            removed |= len(routes) != count
+        if not removed:
             print("Did not find route: %s" % dst_cidr)
-        for r in results:
-            self.routes.remove(r)
 
     def build_config(self):
         '''
             Create our final bird.conf content. Merge the given bird.cfg from constructor with the routes & protocols the user added.
         '''
-        strings_to_merge = []
-
-        # handle all non-static protocols #
+        additions = []
         for protocol, pro_data in self.protocols.items():
             for pro_name, pro_name_data in pro_data.items():
                 if pro_name_data['from_conf']:
                     continue
-                pro_name_data['data'] = self._fix_protocol_data(pro_name_data['data'])
-                strings_to_merge.append('\nprotocol ' + protocol + ' ' + pro_name + ' ' + pro_name_data['data'] + '\n')        
-        
-        # handle static routes #
-        all_routes = self.routes + self.extended_routes
-        all_routes_string = '\n'.join([str(r) for r in all_routes]) 
+                body = self._fix_protocol_data(pro_name_data['data'])
+                additions.append('\nprotocol %s %s %s\n' % (protocol, pro_name, body))
 
-        if 'static' in self.protocols.keys() and BirdCFGCreator.stat_name in self.protocols['static']:
-            # conf file already has our static protcol, just add the routes
-            cfg_lines = self.cfg.split('\n')
-            static_pro_lines = [(index, line) for index, line in enumerate(cfg_lines) if "protocol static %s" % BirdCFGCreator.stat_name in line]
-            static_line = static_pro_lines[0][0]
-            curr_line = cfg_lines[static_line].strip()
-            while ('}' not in curr_line) or ('};' in curr_line):
-                static_line += 1
-                curr_line = cfg_lines[static_line].strip()
-            cfg_lines.insert(static_line , all_routes_string)
-            self.cfg = '\n'.join(cfg_lines) 
-        else:
-            ipv4_addition = "ipv4 {\nexport all;\nimport all;\n};"
-            # ipv6_addition = "ipv6 {\nexport all;\nimport all;\n};"
-            static_protocol = "protocol static %s {\n%s\n%s\n}\n" % (BirdCFGCreator.stat_name, ipv4_addition, all_routes_string)
-            strings_to_merge.append(static_protocol)
+        by_family = {4: [], 6: []}
+        for route in chain(self.routes, self.extended_routes):
+            by_family[route.version].append(str(route))
 
-        return self.cfg + '\n'.join(strings_to_merge)
+        inserts = []
+        for version, name in ((4, self.stat_name), (6, self.stat_name6)):
+            if not by_family[version]:
+                continue
+            body = '\n'.join(by_family[version]) + '\n'
+            if name in self._static_ends:
+                inserts.append((self._static_ends[name], body))
+            else:
+                additions.append('\nprotocol static %s {\nipv%d {\nexport all;\nimport all;\n};\n%s}\n'
+                                 % (name, version, body))
+
+        # Insert from the end so offsets stay valid. Never mutate the base
+        # config: callers can render, edit and render again before uploading.
+        cfg = self.cfg
+        for pos, body in sorted(inserts, reverse=True):
+            cfg = cfg[:pos] + '\n' + body + cfg[pos:]
+        return cfg + ''.join(additions)
 
     def _generate_ips(self, start, total_routes, next_hop, jump):
-        start = struct.unpack('>I', socket.inet_aton(start))[0]
-        end = int(start + total_routes * jump)
-        for i in range(start, end, jump):
-            s = '%s/32via%s;' % (socket.inet_ntoa(struct.pack('>I', i)), next_hop)
-            yield s.split('via')        
+        address = ip_address(start)
+        if not isinstance(jump, int) or not jump:
+            raise ValueError('Expected a nonzero integer route increment')
+        # Validate the whole range before adding any of it to the builder.
+        if (not isinstance(total_routes, int) or total_routes <= 0 or
+                not 0 <= int(address) + (total_routes - 1) * jump < 1 << address.max_prefixlen):
+            raise ValueError('Expected a positive route count within the IPv%d address range' % address.version)
+        for i in range(total_routes):
+            yield '%s/%d' % (address + i * jump, address.max_prefixlen), next_hop
 
     def _fix_protocol_data(self, data):
         """ fix opening & closing brackets for a data protocol string """
@@ -219,24 +221,29 @@ class BirdCFGCreator:
         return data
 
     def _init_protocols_dict(self):
-        protocol_name_pat = "protocol .* \{"
-        protocol_data_pat = "\{.*?\}\n"
-
-        names = re.findall(protocol_name_pat, self.cfg)
-        datas = re.findall(protocol_data_pat, self.cfg, flags=re.DOTALL)
-
-        for name, data in zip(names, datas):
-            name = name.split(' ')
-            pro, pro_name = name [1], name[2]
-            if pro_name.startswith('{'):
-                pro_name = pro  # if there is no name, take the protocol as name
-            if self._is_api_static_protocol(pro_name):
-                self.protocols[pro] = {pro_name: {'from_conf': True, 'data': data}}
-            else:
-                self.add_protocol(pro, pro_name, data.strip('{/}'), from_conf = True)
+        # Locate the closing brace of each protocol, skipping nested channel
+        # and filter blocks, comments, and quoted interface names.
+        tokens = re.compile(r'''#[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'[^']*'|'''
+                            r'\bprotocol\s+(\w+)(?:\s+(\w+))?(?:\s+from\s+\w+)?\s*\{|[{}]', re.S | re.I)
+        depth = 0
+        for token in tokens.finditer(self.cfg):
+            if token.group(1):
+                protocol, name = token.groups()
+                protocol = protocol.lower()
+                start = token.end()
+                depth = 1
+            elif depth and token.group() == '{':
+                depth += 1
+            elif depth and token.group() == '}':
+                depth -= 1
+                if not depth:
+                    if name and protocol == 'static' and self._is_api_static_protocol(name):
+                        self._static_ends[name] = token.start()
+                    if name or protocol not in self.protocols:
+                        self.add_protocol(protocol, name or protocol, self.cfg[start:token.start()], from_conf=True)
 
     def _is_api_static_protocol(self, pro_name):
-        return pro_name == BirdCFGCreator.stat_name
+        return pro_name in (self.stat_name, self.stat_name6)
 
     def __repr__(self):
         return "Routes: {}\nExtended: {}\nProtocols: {}".format(self.routes, self.extended_routes, self.protocols)
@@ -292,27 +299,29 @@ class BirdCFGCreator:
 
 class Route:
 
-    ipv4_cidr_re = "^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])(\/(3[0-2]|[1-2][0-9]|[0-9]))$"
-    ipv6_cidr_re = "^s*((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3})|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|((:[0-9A-Fa-f]{1,4})?:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3}))|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|((:[0-9A-Fa-f]{1,4}){0,2}:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3}))|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|((:[0-9A-Fa-f]{1,4}){0,3}:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3}))|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|((:[0-9A-Fa-f]{1,4}){0,4}:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3}))|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|((:[0-9A-Fa-f]{1,4}){0,5}:((25[0-5]|2[0-4]d|1dd|[1-9]?d)(.(25[0-5]|2[0-4]d|1dd|[1-9]?d)){3}))|:)))(%.+)?s*(\/([0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8]))?$"
-
     def __init__(self, dst_cidr, next_hop):
-        ''' Construct Route object specifing how to get dst_cidr '''
-        if not Route.is_ipv4_cidr(dst_cidr) and not Route.is_ipv6_cidr(dst_cidr):
-            raise ValueError("Destention IP: '{}' isn't valid, should be: A.B.C.D/MASK".format(dst_cidr))
-        
+        self.version = self._cidr_version(dst_cidr)
+        if not self.version:
+            raise ValueError("Expected an IPv4 or IPv6 prefix, got: %s" % dst_cidr)
         self.dst_cidr = dst_cidr
         self.next_hop = next_hop
-    
+
+    @staticmethod
+    def _cidr_version(prefix):
+        if isinstance(prefix, str) and '/' in prefix:
+            try:
+                return ip_network(prefix).version
+            except ValueError:
+                pass
+        return None
+
     @staticmethod
     def is_ipv4_cidr(ip):
-        return re.search(Route.ipv4_cidr_re, ip)
+        return Route._cidr_version(ip) == 4
 
     @staticmethod
     def is_ipv6_cidr(ip):
-        return re.search(Route.ipv6_cidr_re, ip)
-
-    def __cmp__(self, other):
-        return self.dst_cidr == other.dst_cidr and self.next_hop == other.next_hop
+        return Route._cidr_version(ip) == 6
 
     def __repr__(self):
         semi_colon = '' if self.next_hop.endswith(';') else ';'

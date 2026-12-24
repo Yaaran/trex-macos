@@ -76,7 +76,7 @@ struct rte_mbuf * utl_rte_pktmbuf_deepcopy(struct rte_mempool *mp,
     m = mc; /* root */
     pktlen = mi->pkt_len;
     origin_pktlen = mi->pkt_len;
-    m->dynfield_ptr = mi->dynfield_ptr;
+    trex_mbuf_tunnel(m) = trex_mbuf_tunnel(mi);
     uint16_t off=0;
         
     nseg = 0;

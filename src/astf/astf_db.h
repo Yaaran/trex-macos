@@ -547,9 +547,6 @@ class CAstfDB  : public CTRexDummyCommand  {
     }
     const std::vector<std::string>& get_tg_names();
 
-private:
-    bool validate_profile(Json::Value profile,std::string & err);
-
  private:
     CEmulAppProgram * get_server_prog_by_port(uint16_t port, uint8_t socket_id);
     CEmulAppProgram * get_prog(uint32_t temp_index, int side, uint8_t socket_id);

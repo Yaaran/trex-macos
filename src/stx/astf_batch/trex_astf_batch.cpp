@@ -28,9 +28,13 @@ limitations under the License.
 TrexDpCoreAstfBatch::TrexDpCoreAstfBatch(uint32_t thread_id, CFlowGenListPerThread *core) :
         TrexDpCore(thread_id, core, STATE_TRANSMITTING) {
     m_core->Create_tcp_ctx();
+    if (CGlobalInfo::m_options.m_astf_best_effort_mode) {
+        m_redirect = new MbufRedirectCache(m_core->m_c_tcp, m_core->m_max_threads, thread_id);
+    }
 }
 
 TrexDpCoreAstfBatch::~TrexDpCoreAstfBatch(void) {
+    delete m_redirect;
     m_core->Delete_tcp_ctx();
 }
 
@@ -57,12 +61,16 @@ TrexDpCoreAstfBatch::start_astf() {
         }
     }
 
+#if !defined(__APPLE__) || defined(TREX_SIM)
+    // The Darwin engine loads all workers on the control thread, so one
+    // failed profile cannot leave the other workers waiting at the barrier.
     try {
         m_core->load_tcp_profile();
     } catch (const TrexException &ex) {
         std::cerr << "ERROR in ASTF object creation: " << ex.what();
         return;
     }
+#endif
 
     d_time_flow = m_core->m_c_tcp->get_fif_d_time(0); /* set by Create_tcp function */
 
@@ -130,7 +138,13 @@ TrexDpCoreAstfBatch::start_astf() {
     }
 #endif
     m_core->pre_flush_file();
+    if (m_redirect)
+        m_redirect->start_redirect_timer();
     m_core->m_node_gen.flush_file(c_stop_sec, d_time_flow, false, m_core, old_offset);
+    // The clean-close loop waits for an empty timer wheel. Stop the
+    // periodic flush first; late replies are then redirected immediately.
+    if (m_redirect)
+        m_redirect->flush_and_stop_redirect();
     m_core->post_flush_file();
 
 #ifdef VALG

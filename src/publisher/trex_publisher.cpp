@@ -45,20 +45,28 @@ TrexPublisher::Create(uint16_t port, bool disable){
     }
 
     /* change the pthread name temporarly for the socket creation */
+#ifndef __APPLE__
     pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
     pthread_setname_np(pthread_self(), "Trex Publisher");
+#endif
 
     m_publisher = zmq_socket (m_context, ZMQ_PUB);
 
     /* restore it */
+#ifndef __APPLE__
     pthread_setname_np(pthread_self(), thread_name);
+#endif
 
-    if ( m_context == 0 ) {
+    if ( m_publisher == 0 ) {
         show_zmq_last_error("can't create ZMQ socket");
     }
 
     std::stringstream ss;
+#ifdef __APPLE__
+    ss << "tcp://127.0.0.1:" << port;
+#else
     ss << "tcp://*:" << port;
+#endif
 
     int rc = zmq_bind (m_publisher, ss.str().c_str());
     if (rc != 0 ) {

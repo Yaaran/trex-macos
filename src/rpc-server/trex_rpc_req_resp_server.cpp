@@ -89,7 +89,11 @@ void TrexRpcServerReqRes::_rpc_thread_cb_int() {
     std::stringstream ss;
     int zmq_rc;
     
+#ifdef __APPLE__
+    pthread_setname_np("Trex ZMQ sync");
+#else
     pthread_setname_np(pthread_self(), "Trex ZMQ sync");
+#endif
 
     m_monitor.create(m_name, 1);
     TrexWatchDog::getInstance().register_monitor(&m_monitor);
@@ -105,7 +109,11 @@ void TrexRpcServerReqRes::_rpc_thread_cb_int() {
 
     switch (m_cfg.get_protocol()) {
     case TrexRpcServerConfig::RPC_PROT_TCP:
+#ifdef __APPLE__
+        ss << "tcp://127.0.0.1:";
+#else
         ss << "tcp://*:";
+#endif
         break;
     default:
         /* for now we do not support any other protocol */

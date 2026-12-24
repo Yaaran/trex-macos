@@ -47,26 +47,7 @@ bool CAstfJsonValidator::Create(std::string input_schema_file){
     return(true);
 }
 
-int CAstfJsonValidator::get_max_buffer(Json::Value  program){
-
-    int max_val=-1;
-    Json::Value commands=program["commands"];
-    int i; 
-    for (i=0; i<commands.size(); i++) {
-        Json::Value cmd=commands[i];
-        Json::Value buf_index=cmd["buf_index"];
-        if (buf_index != Json::nullValue){
-            if ( max_val <buf_index.asInt() ){
-                max_val =buf_index.asInt();
-            }
-        }
-    }
-    return(max_val);
-}
-
-
-bool CAstfJsonValidator::validate_ip_gen(Json::Value  ip_gen,
-                                        std::string & err){
+bool CAstfJsonValidator::validate_ip_gen(const Json::Value &ip_gen, std::string &err) {
 
     std::string a[]={"ip_start","ip_end","ip_offset"};
     for (const std::string &key : a) {
@@ -82,83 +63,78 @@ bool CAstfJsonValidator::validate_ip_gen(Json::Value  ip_gen,
             return(false);
         }
     }
-    return(true);;
+    return true;
 }
 
 
-bool CAstfJsonValidator::validate_program(Json::Value  profile,
-                                          std::string & err){
-    int program_size = profile["program_list"].size() ;
-    if (program_size < 1) {
-        err = "Validation failed: profile must have at least one programs";
-        return(false);
+bool CAstfJsonValidator::validate_program(const Json::Value &profile, std::string &err) {
+    const auto &programs = profile["program_list"];
+    const auto &pools = profile["ip_gen_dist_list"];
+    const auto &buffers = profile["buf_list"];
+    const auto groups = profile["tg_names"].size();
+    auto valid_index = [](const Json::Value &index, const Json::Value &list) {
+        return index.isUInt() && index.asUInt() < list.size();
+    };
+    if (groups >= UINT16_MAX) {
+        err = "Validation failed: too many template groups";
+        return false;
     }
-
-    int max_temp=-1;
-    int ip_gen_max=-1;
-    int i;
-    for (i=0; i<profile["templates"].size(); i++) {
-        Json::Value temp= profile["templates"][i];
-        int pinx_c=temp["client_template"]["program_index"].asInt();
-        int pinx_s=temp["server_template"]["program_index"].asInt();
-        int ip_gen_c=temp["client_template"]["ip_gen"]["dist_client"]["index"].asInt();
-        int ip_gen_s=temp["client_template"]["ip_gen"]["dist_server"]["index"].asInt();
-        max_temp  = std::max(max_temp,std::max(pinx_c,pinx_s));
-        ip_gen_max = std::max(ip_gen_max,std::max(ip_gen_c,ip_gen_s));
-        /* check dist_client and dist_server direction in ip_gen_dist_list */
-        if (ip_gen_c == ip_gen_s) {
-            Json::Value dist_list = profile["ip_gen_dist_list"];
-            std::stringstream ss;
-            ss << "Validation failed : client direction is " << dist_list[ip_gen_c]["dir"] << ", server direction is " << dist_list[ip_gen_s]["dir"] <<std::endl;
-            err = ss.str();
-            return(false);
+    bool has_rate = false;
+    for (const auto &entry : profile["templates"]) {
+        const auto &client = entry["client_template"];
+        const auto &server = entry["server_template"];
+        if (!valid_index(client["program_index"], programs) ||
+            !valid_index(server["program_index"], programs)) {
+            err = "Validation failed: invalid program index";
+            return false;
+        }
+        const auto &c = client["ip_gen"]["dist_client"]["index"];
+        const auto &s = client["ip_gen"]["dist_server"]["index"];
+        if (!valid_index(c, pools) || !valid_index(s, pools) ||
+            pools[c.asUInt()]["dir"] != "c" || pools[s.asUInt()]["dir"] != "s") {
+            err = "Validation failed: invalid client or server IP pool";
+            return false;
+        }
+        const auto &group = entry["tg_id"];
+        if (!group.isNull() && (!group.isUInt() || group.asUInt() > groups)) {
+            err = "Validation failed: invalid template group";
+            return false;
+        }
+        if (server["assoc"].empty()) {
+            err = "Validation failed: missing server association";
+            return false;
+        }
+        // Templates called by another program may omit cps. The scheduler
+        // still needs at least one template that starts connections.
+        if (client["cps"].asDouble() > 0)
+            has_rate = true;
+    }
+    if (!has_rate) {
+        err = "Validation failed: at least one template must specify a positive cps";
+        return false;
+    }
+    for (const auto &program : programs) {
+        for (const auto &cmd : program["commands"]) {
+            if (cmd.isMember("buf_index") && !valid_index(cmd["buf_index"], buffers)) {
+                err = "Validation failed: invalid buffer index";
+                return false;
+            }
+            if (cmd["name"] == "set_template" &&
+                (!cmd["tg_id"].isUInt() || !cmd["tg_id"].asUInt() || cmd["tg_id"].asUInt() > groups)) {
+                err = "Validation failed: invalid target template group";
+                return false;
+            }
         }
     }
-
-    /* check #templates */
-    if ( max_temp >= profile["program_list"].size() ) {
-        std::stringstream ss;
-        ss << "Validation failed : max program index is " << max_temp << " bigger than the number of programs " << profile["program_list"].size() <<std::endl;
-        err = ss.str();
-        return(false);
+    for (const auto &pool : pools) {
+        if (!validate_ip_gen(pool, err))
+            return false;
     }
-    /* check # ip_gen */
-    if ( ip_gen_max >= profile["ip_gen_dist_list"].size() ) {
-        std::stringstream ss;
-        ss << "Validation failed : max ip generator index is " << ip_gen_max << " bigger than the number of generators " << profile["ip_gen_dist_list"].size() <<std::endl;
-        err = ss.str();
-        return(false);
-    }
-
-    /* check # buffers */
-    int max_buffer=-1;
-    for (i=0; i<program_size; i++) {
-        Json::Value program= profile["program_list"][i];
-        max_buffer=std::max(max_buffer,get_max_buffer(program));
-    }
-
-    /* check buffer size */
-    if ( (max_buffer >= profile["buf_list"].size()) && (profile["buf_list"].size()>0)) {
-        std::stringstream ss;
-        ss << "Validation failed : max buffer size is " << max_buffer << " bigger than " << profile["buf_list"].size() <<std::endl;
-        err = ss.str();
-        return(false);
-    }
-
-    /* validate generator IPs */
-    for (i=0; i<profile["ip_gen_dist_list"].size(); i++) {
-        Json::Value ip_gen= profile["ip_gen_dist_list"][i];
-        if (!validate_ip_gen(ip_gen,err)){
-            return(false);
-        }
-    }
-
-    return(true);
+    return true;
 }
 
 
-bool CAstfJsonValidator::validate_profile(Json::Value  profile, 
-                                          std::string & err){
+bool CAstfJsonValidator::validate_profile(const Json::Value &profile, std::string &err) {
 
     Validator validator;
     JsonCppAdapter myTargetAdapter(profile);

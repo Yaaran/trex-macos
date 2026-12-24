@@ -205,7 +205,7 @@ get_str_trex_traffic_mode(trex_traffic_mode_t ttm_mode){
                           "STF",
                           "STL",
                           "ASTF",
-                          "STF_BATCH",
+                          "ASTF_BATCH",
                           "DUMP_INTERFACES" };
 
    return (str[ttm_mode]);
@@ -221,13 +221,18 @@ int CDpdkMode::choose_mode(uint32_t cap){
 
     /* valid options in each traffic mode */
     modes.push_back( {OP_MODE_STF, true,  { tmDROP_QUE_FILTER,tmONE_QUE } } );
+#ifdef __APPLE__
+    // The STF RX core polls every queue without a dedicated filter queue.
+    modes.push_back( {OP_MODE_STF, false, { tmMULTI_QUE } } );
+#else
     modes.push_back( {OP_MODE_STF, false, { tmDROP_QUE_FILTER } } );
+#endif
 
     modes.push_back( {OP_MODE_STL, true,  { tmDROP_QUE_FILTER,tmONE_QUE } } );
     modes.push_back( {OP_MODE_STL, false, { tmDROP_QUE_FILTER,tmMULTI_QUE } } );
 
     modes.push_back( {OP_MODE_ASTF_BATCH, true,  { tmRSS_DROP_QUE_FILTER,tmONE_QUE } } ); /* only filter is needed here */
-    modes.push_back( {OP_MODE_ASTF_BATCH, false, { tmRSS_DROP_QUE_FILTER } } );
+    modes.push_back( {OP_MODE_ASTF_BATCH, false, { tmRSS_DROP_QUE_FILTER,tmMULTI_QUE } } );
 
     modes.push_back( {OP_MODE_ASTF, true,  { tmRSS_DROP_QUE_FILTER,tmONE_QUE } } ); 
     modes.push_back( {OP_MODE_ASTF, false, { tmRSS_DROP_QUE_FILTER,tmMULTI_QUE } } );

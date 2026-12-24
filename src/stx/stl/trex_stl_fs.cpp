@@ -43,6 +43,7 @@ stop_stream: HW_ID_STOPPED
 del_stream: HW_ID_INIT
 reset_stream: HW_ID_FREE - putting it back as if it was just added
  */
+#include <inttypes.h>
 #include <sstream>
 #include <string>
 #include <iostream>
@@ -1259,7 +1260,7 @@ void CFlowStatRuleMgr::update_counters(bool update_rate, uint16_t min_f, uint16_
                     tx_per_flow_t tx_pkts = m_tx_stats[i - min_f];
                     CFlowStatUserIdInfo *p_user_id = m_user_id_map.find_user_id(m_hw_id_map.get_user_id(i));
                     if (likely(p_user_id != NULL)) {
-                        DEBUG_PRINT("port: %d, hw_id:%d tx_pkts:%lu\n", port, i, tx_pkts.get_pkts());
+                        DEBUG_PRINT("port: %d, hw_id:%d tx_pkts:%" PRIu64 "\n", port, i, tx_pkts.get_pkts());
                         p_user_id->update_tx_vals(port, tx_pkts, is_last, now, update_rate);
                     } else {
                         m_tx_cant_count_err[port] += tx_pkts.get_pkts();;
@@ -1278,7 +1279,7 @@ void CFlowStatRuleMgr::update_counters(bool update_rate, uint16_t min_f, uint16_
                     tx_per_flow_t tx_pkts = m_tx_stats_payload[i - min_l];
                     CFlowStatUserIdInfo *p_user_id = m_user_id_map.find_user_id(m_hw_id_map_payload.get_user_id(i));
                     if (likely(p_user_id != NULL)) {
-                        DEBUG_PRINT("payload - port: %d, hw_id:%d tx_pkts:%lu\n", port, i, tx_pkts.get_pkts());
+                        DEBUG_PRINT("payload - port: %d, hw_id:%d tx_pkts:%" PRIu64 "\n", port, i, tx_pkts.get_pkts());
                         p_user_id->update_tx_vals(port, tx_pkts, is_last, now, update_rate);
                     } else {
                         m_tx_cant_count_err[port] += tx_pkts.get_pkts();;

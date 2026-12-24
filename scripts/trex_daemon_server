@@ -1,6 +1,12 @@
 #! /bin/bash
+""":"
+if [[ $(uname -s) == Darwin ]]; then
+    here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+    exec "${TREX_PYTHON:-$here/../.venv/bin/python}" "$here/../macos/daemon.py" "$@"
+fi
 "source" "find_python.sh" "--local"
 "exec" "$PYTHON" "$0" "$@"
+":"""
 
 import os, sys
 import tempfile

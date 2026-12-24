@@ -3,6 +3,9 @@
 
 TRex is a traffic generator for Stateful and Stateless use cases.
 
+For Apple Silicon, see the link:macos/README.md[macOS engine, simulators, EMU and GUI guide].
+It includes a local loopback example that runs without root or physical interfaces.
+
 Traditionally, network infrastructure devices have been tested using commercial traffic generators, while the performance was measured using metrics like packets per second (PPS) and No Drop Rate (NDR). As the network infrastructure functionality has become more complex, stateful traffic generators have become necessary in order to test with more realistic application traffic pattern scenarios.
 Realistic and Stateful traffic generators are needed in order to:
 

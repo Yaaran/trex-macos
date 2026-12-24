@@ -66,7 +66,7 @@ static int kbhit(void) {
 static int getch(void){
     int r;
     unsigned char c;
-    if ((r = read(0, &c, sizeof(c))) < 0) {
+    if ((r = read(0, &c, sizeof(c))) <= 0) {
         return r;
     } else {
         return c;
@@ -79,11 +79,14 @@ int utl_termio_init(){
     save_termio();
     set_conio_terminal_mode();
 
-    /* stdout is non-blocking */
+#ifndef __APPLE__
+    /* On macOS the shell may share this file description with us.
+     * Changing O_NONBLOCK would also change the shell's terminal I/O. */
     int fd = fileno(stdout);
     int f = fcntl(fd, F_GETFL, 0);
     f |= O_NONBLOCK;
     fcntl(fd, F_SETFL, f);
+#endif
 
     return (0);
 }
@@ -98,7 +101,7 @@ int utl_termio_try_getch(void){
 }
 
 int utl_termio_reset(void){
-    tcsetattr(fileno(stdin), TCSANOW, &oldterm);
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldterm);
     return (0);
 }
 

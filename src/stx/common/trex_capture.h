@@ -23,7 +23,9 @@ limitations under the License.
 
 #include <stdint.h>
 #include <assert.h>
+#include <atomic>
 #include <mutex>
+#include <vector>
 
 #include "trex_pkt.h"
 #include "trex_capture_rc.h"
@@ -148,8 +150,21 @@ public:
     inline bool match(const rte_mbuf_t *m) const {
         assert(m_bpf_h);
 
-        const char *buffer = rte_pktmbuf_mtod(m, char *);
-        uint32_t len       = rte_pktmbuf_pkt_len(m);
+        if (m_bpf_filter.empty())
+            return true;
+        const char *buffer = rte_pktmbuf_mtod(m, const char *);
+        const uint32_t len = rte_pktmbuf_pkt_len(m);
+        if (len == 0)
+            return false;
+        // BPF takes a single contiguous range. STL VM and ASTF can keep a
+        // writable header and a shared payload in different segments.
+        if (len > rte_pktmbuf_data_len(m)) {
+            static thread_local std::vector<uint8_t> frame;
+            frame.resize(len);
+            if (mbuf_to_buffer(frame.data(), m, len) != len)
+                return false;
+            buffer = reinterpret_cast<const char *>(frame.data());
+        }
         
         #ifdef TREX_USE_BPFJIT
             int rc = bpfjit_run(m_bpf_h, buffer, len);
@@ -326,6 +341,7 @@ class EndpointBuffer {
     uint32_t m_size;
     uint32_t m_reserved;
     uint16_t m_count;   /* packet count */
+    bool m_sealed = false;
 
 public:
     EndpointBuffer();
@@ -340,10 +356,8 @@ public:
     uint8_t * reserve_block(uint32_t size);
     void consume_block(uint32_t size);
 
+    void seal() { m_sealed = true; }
     bool in_use() const { return m_size != m_reserved; }
-    bool has_reserved(uint8_t *block) const {
-        return (block - m_base) < m_reserved;
-    }
 };
 
 class CaptureEndpoint {
@@ -399,9 +413,10 @@ private:
     uint64_t m_packet_limit;    // limit count of saved packets to endpoint
     uint64_t m_packet_count;    // total count of saved packets to endpoint
     uint64_t m_packet_bytes;    // total bytes of saved packets to endpoint
+    uint64_t m_stream_bytes = 0; // serialized bytes, including file header and record framing
 
-    uint8_t* allocate_block(uint32_t size);
-    void finalize_block(uint8_t *block, uint32_t size, uint32_t bytes);
+    uint8_t* allocate_block(uint32_t size, EndpointBuffer *&buffer);
+    void finalize_block(EndpointBuffer *buffer, uint32_t size, uint32_t bytes, uint64_t timestamp_ns);
 
 public:
     void set_packet_limit(uint64_t limit) { m_packet_limit = limit; }
@@ -434,7 +449,8 @@ public:
                          uint64_t limit,
                          const CaptureFilter &filter,
                          TrexPktBuffer::mode_e mode,
-                         CaptureEndpoint *endpoint);
+                         CaptureEndpoint *endpoint,
+                         uint16_t snaplen);
     
     ~TrexCapture();
     
@@ -502,6 +518,7 @@ public:
     
 private:
     state_e          m_state;
+    uint16_t         m_snaplen;
     TrexPktBuffer   *m_pkt_buffer;
     dsec_t           m_start_ts;
     CaptureFilter    m_filter;
@@ -586,7 +603,7 @@ public:
      * on rx only
      */
     bool is_rx_active(uint8_t port) const {
-        return m_global_filter.in_rx(port);
+        return (m_rx_ports.load(std::memory_order_relaxed) & (1ULL << port)) != 0;
     }
     
     /**
@@ -596,14 +613,14 @@ public:
     inline void handle_pkt_tx(const rte_mbuf_t *m, int port) {
 
         /* fast path */
-        if (likely(!m_global_filter.in_tx(port))) {
+        if (likely(!(m_tx_ports.load(std::memory_order_relaxed) & (1ULL << port)))) {
             return;
         }
         
         /* TX core always locks */
         std::unique_lock<std::mutex> ulock(m_lock);
         
-        /* check again the global filter (because of RX fast path might not lock) */
+        /* The filter may have changed while waiting for the lock. */
         if (m_global_filter.in_tx(port)) {
             handle_pkt_slow_path(m, port, TrexPkt::ORIGIN_TX);
         }
@@ -612,18 +629,18 @@ public:
         
     }
 
-    /* handle ASTF case where packets are in dp core */
+    /* Packets consumed by an STL or ASTF worker. */
     inline void handle_pkt_rx_dp(const rte_mbuf_t *m, int port) {
 
         /* fast path */
-        if (likely(!m_global_filter.in_rx(port))) {
+        if (likely(!is_rx_active(port))) {
             return;
         }
 
         /* TX core always locks */
         std::unique_lock<std::mutex> ulock(m_lock);
 
-        /* check again the global filter (because of RX fast path might not lock) */
+        /* The filter may have changed while waiting for the lock. */
         if (m_global_filter.in_rx(port)) {
             handle_pkt_slow_path(m, port, TrexPkt::ORIGIN_RX);
         }
@@ -634,8 +651,8 @@ public:
 
     /** 
      * handle packet on RX side 
-     * RX side might or might not use a lock - depends if there are 
-     * other TX cores being captured 
+     * The RX core owns filter changes. Workers may append to the same
+     * recorder even when only RX ports are selected.
      */
     inline void handle_pkt_rx(const rte_mbuf_t *m, int port) {
         
@@ -644,14 +661,7 @@ public:
             return;
         }
         
-        /* create a RAII object lock but do not lock yet */
-        std::unique_lock<std::mutex> ulock(m_lock, std::defer_lock);
-        
-        /* if we are not alone - lock */
-        if (m_global_filter.get_tx_active_map() != 0) {
-            ulock.lock();
-        }
-        
+        std::lock_guard<std::mutex> lock(m_lock);
         handle_pkt_slow_path(m, port, TrexPkt::ORIGIN_RX);
         
     }
@@ -683,6 +693,10 @@ private:
     
     /* a union of all the filters curently active */
     CaptureFilter m_global_filter;
+    // Workers may read these fast-path hints while the RX core replaces
+    // the filter. All worker access to the filter itself uses m_lock.
+    std::atomic<uint64_t> m_rx_ports{0};
+    std::atomic<uint64_t> m_tx_ports{0};
     
     /* slow path lock*/
     std::mutex    m_lock;

@@ -72,9 +72,12 @@ void TopoGW::to_json(Json::Value &obj) {
 }
 
 
-TopoVIF::TopoVIF(string src_mac, uint16_t vlan, string src_ipv4, string src_ipv6) {
+TopoVIF::TopoVIF(string src_mac, uint16_t vlan, string src_ipv4, string src_ipv6,
+                 uint16_t outer_vlan, uint16_t outer_tpid) {
     m_src_mac  = src_mac;
     m_vlan     = vlan;
+    m_outer_vlan = outer_vlan;
+    m_outer_tpid = outer_tpid;
     m_src_ipv4 = src_ipv4;
     m_src_ipv6 = src_ipv6;
 }
@@ -82,7 +85,14 @@ TopoVIF::TopoVIF(string src_mac, uint16_t vlan, string src_ipv4, string src_ipv6
 
 void TopoVIF::to_json(Json::Value &obj) {
     obj["src_mac"]  = m_src_mac;
-    obj["vlan"]     = m_vlan;
+    if (m_outer_vlan) {
+        obj["vlan"].append(m_outer_vlan);
+        obj["vlan"].append(m_vlan);
+    } else {
+        obj["vlan"] = m_vlan;
+    }
+    if (m_outer_tpid != 0x8100)
+        obj["outer_tpid"] = m_outer_tpid;
     obj["src_ipv4"] = m_src_ipv4;
     obj["src_ipv6"] = m_src_ipv6;
 }
@@ -116,7 +126,7 @@ void TopoMngr::from_json_str(const string &topo_buffer) {
 
     for (auto &vif : vifs) {
 
-        uint8_t trex_port = json_map_get(vif, "trex_port", "VIF").asUInt();
+        unsigned trex_port = json_map_get(vif, "trex_port", "VIF").asUInt();
         if ( trex_port >= TREX_MAX_PORTS ) {
             parse_err("VIF TRex port is too large: " + to_string(trex_port));
         }
@@ -130,12 +140,25 @@ void TopoMngr::from_json_str(const string &topo_buffer) {
         string src_ipv4 = json_map_get(vif, "src_ipv4", "VIF").asString();
         string src_ipv6 = json_map_get(vif, "src_ipv6", "VIF").asString();
 
-        uint16_t vlan = json_map_get(vif, "vlan", "VIF").asUInt();
-        if (vlan > 4096) {
-          parse_err("VIF 'vlan' is too large: " + to_string(vlan));
+        const auto tags = json_map_get(vif, "vlan", "VIF");
+        auto vlan_id = [](const Json::Value &value, bool allow_zero) {
+            if (!value.isUInt() || value.asUInt() > 4094 || (!allow_zero && !value.asUInt()))
+                parse_err("Invalid VIF VLAN ID");
+            return uint16_t(value.asUInt());
+        };
+        uint16_t outer = 0, vlan;
+        if (tags.isArray()) {
+            if (tags.size() != 2)
+                parse_err("Expected [outer, inner] VLAN IDs");
+            outer = vlan_id(tags[0u], false);
+            vlan = vlan_id(tags[1u], false);
+        } else {
+            vlan = vlan_id(tags, true);
         }
-
-        TopoVIF vif_obj(src_mac, vlan, src_ipv4, src_ipv6);
+        const auto tpid = vif.get("outer_tpid", 0x8100);
+        if (!tpid.isUInt() || (tpid.asUInt() != 0x8100 && (!vlan || tpid.asUInt() != 0x88a8)))
+            parse_err("Invalid outer VLAN TPID");
+        TopoVIF vif_obj(src_mac, vlan, src_ipv4, src_ipv6, outer, tpid.asUInt());
         if ( !tmp_topo_per_port[trex_port].insert(std::make_pair(sub_if, vif_obj)).second ) {
             parse_err("Double sub_if: " + to_string(sub_if));
         }
@@ -147,7 +170,7 @@ void TopoMngr::from_json_str(const string &topo_buffer) {
 
     for (auto &gw : gws) {
 
-        uint8_t trex_port = json_map_get(gw, "trex_port", "GW").asUInt();
+        unsigned trex_port = json_map_get(gw, "trex_port", "GW").asUInt();
         if ( trex_port >= TREX_MAX_PORTS ) {
             parse_err("GW TRex port is too large: " + to_string(trex_port));
         }

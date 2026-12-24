@@ -36,6 +36,9 @@ limitations under the License.
 #include "stl/trex_stl_rpc_cmds.h"
 #include "trex_astf_rx_core.h"
 #include "trex_astf_topo.h"
+#if defined(__APPLE__) && defined(RTE_DPDK)
+#include "trex_darwin_routes.h"
+#endif
 
 #include "stt_cp.h"
 
@@ -89,14 +92,12 @@ TrexAstf::TrexAstf(const TrexSTXCfg &cfg) : TrexStateless(cfg, true) {
     m_stopping_dp = false;
     m_starting_dp = false;
 
-    /* create RX core */
-    CRxCore *rx = (CRxCore*) new CRxAstfCore();
-    rx->create(cfg.m_rx_cfg);
+    /* TrexStateless cleans up the RX core if create() fails. */
+    m_rx = new CRxAstfCore();
+    get_stl_rx()->create(cfg.m_rx_cfg);
     m_sync_b = api.get_sync_barrier();
     set_barrier(0.5); /* for the first epoch */
     m_fl = api.get_fl();
-
-    m_rx = rx;
 
     /* Create default profile for backward compatibility */
     TrexAstfPerProfile* instance = new TrexAstfPerProfile(this);
@@ -342,6 +343,9 @@ void TrexAstf::acquire_context(const string &user, bool force) {
     if ( get_owner().is_free() || force ) {
         get_owner().own("", 0);
         for (auto &port: m_ports) {
+#if defined(__APPLE__) && defined(RTE_DPDK)
+            trex_tx_routes[port.first].clear();
+#endif
             port.second->get_owner().own(user, 0);
         }
     } else {
@@ -351,6 +355,9 @@ void TrexAstf::acquire_context(const string &user, bool force) {
 
 void TrexAstf::release_context() {
     for (auto &port: m_ports) {
+#if defined(__APPLE__) && defined(RTE_DPDK)
+        trex_tx_routes[port.first].clear();
+#endif
         port.second->get_owner().release();
     }
     get_owner().release();
@@ -1346,7 +1353,7 @@ void TrexAstfPerProfile::add_flow_info(Json::Value& flows) {
 
 void TrexAstfPerProfile::get_flow_info(Json::Value& flows, uint64_t index) {
     if (m_flows_limit) {
-        uint64_t limit = std::min(m_flows_info.size(), m_flows_limit);
+        uint64_t limit = std::min<uint64_t>(m_flows_info.size(), m_flows_limit);
         if (m_flows_index - index > limit) {
             index = m_flows_index - limit;
         }

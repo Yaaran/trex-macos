@@ -439,9 +439,9 @@ protected:
     /* accessed from control core */
     volatile bool                               m_is_active;
     std::unordered_map<std::string, TPGRxCtx*>  m_tpg_ctx;       // Rx TPG Contexts
-    void*                                       m_zmq_ctx;
-    void*                                       m_zmq_rx_socket; // in respect to TRex interface (rx->emu)
-    void*                                       m_zmq_tx_socket; // in respect to TRex interface (emu->tx)
+    void*                                       m_zmq_ctx = nullptr;
+    void*                                       m_zmq_rx_socket = nullptr; // rx->emu
+    void*                                       m_zmq_tx_socket = nullptr; // emu->tx
     CZmqPacketWriter                            m_zmq_wr;
     CZmqPacketReader                            m_zmq_rd;
     bool                                        m_ex_zmq_enabled;

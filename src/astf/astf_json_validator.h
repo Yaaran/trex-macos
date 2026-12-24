@@ -53,16 +53,12 @@ public:
     bool validate_profile_file(std::string  input_json_filename, 
                                std::string & err);
 
-    bool validate_profile(Json::Value  profile, 
-                          std::string & err);
+    bool validate_profile(const Json::Value &profile, std::string &err);
 
 private:
 
-    bool validate_program(Json::Value  profile,
-                          std::string & err);
-    int get_max_buffer(Json::Value  program);
-    bool validate_ip_gen(Json::Value  ip_gen,
-                        std::string & err);
+    bool validate_program(const Json::Value &profile, std::string &err);
+    bool validate_ip_gen(const Json::Value &ip_gen, std::string &err);
 
 
 

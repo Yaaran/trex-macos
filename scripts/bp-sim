@@ -1,0 +1,12 @@
+#!/bin/bash
+here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+export TREX_ASTF_SCHEMA="$here/astf_schema.json"
+exe="$here/bp-sim-64"
+if [[ $(uname -s) == Darwin ]]; then
+    exe="$here/../macos/build/bp-sim-64"
+fi
+if [[ $1 == --debug ]]; then
+    exe="$exe-debug"
+    shift
+fi
+exec "$exe" "$@"

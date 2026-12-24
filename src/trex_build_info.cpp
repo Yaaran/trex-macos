@@ -19,10 +19,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 #include "trex_build_info.h"
+#ifndef __APPLE__
 #include <gnu/libc-version.h>
+#include <features.h>
+#endif
 
 #include <sstream>
-#include <features.h>
 #include <iostream>
 
 bool TrexBuildInfo::is_sanitized() {
@@ -40,22 +42,34 @@ std::string TrexBuildInfo::get_gcc_built_with_vesrion() {
 
 
 std::string TrexBuildInfo::get_glibc_built_with_version() {
+#ifdef __APPLE__
+    return "libSystem";
+#else
     std::stringstream ss;
     ss << __GLIBC__ << "." << __GLIBC_MINOR__;
     
     return ss.str();
+#endif
 }
 
 
 std::string TrexBuildInfo::get_host_glibc_version() {
+#ifdef __APPLE__
+    return "libSystem";
+#else
     return gnu_get_libc_version();
+#endif
 }
 
 
 void TrexBuildInfo::show() {
     std::cout << "\n";
+#ifdef __APPLE__
+    std::cout << "Compiled with         :   " << get_gcc_built_with_vesrion() << "\n";
+#else
     std::cout << "Compiled with GCC     :   " << get_gcc_built_with_vesrion() << "\n";
     std::cout << "Compiled with glibc   :   " << get_glibc_built_with_version() << " (host: " << get_host_glibc_version() << ")\n";
+#endif
     std::cout << "Sanitized image       :   " << (is_sanitized() ? "yes" : "no") << "\n";
 }
 

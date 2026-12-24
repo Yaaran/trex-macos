@@ -1,4 +1,38 @@
 #! /bin/bash
+if [[ $(uname -s) == Darwin ]]; then
+  here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+  if [[ $1 == --dump-interfaces ]]; then
+    exec "$here/trex-cfg" "$@"
+  fi
+  if [[ ! -x "$here/../macos/build/t-rex-64" ]]; then
+    echo "Build the macOS engine first: python3 macos/build.py (see macos/README.md)" >&2
+    exit 1
+  fi
+  # Keep --cfg relative to the caller while locating the ASTF profile schema.
+  export TREX_ASTF_SCHEMA="$here/astf_schema.json"
+  batch=false
+  astf=false
+  services=false
+  for arg in "$@"; do
+    case "$arg" in
+      --check-config|--help|-h|-\?) exec "$here/../macos/build/t-rex-64" "$@" ;;
+      --emu|--scapy-server|--bird-server) services=true ;;
+      -f) batch=true ;;
+      --astf) astf=true ;;
+    esac
+  done
+  if [[ "$services" == true ]]; then
+    export PYTHONPATH="$here/automation/trex_control_plane/interactive${PYTHONPATH:+:$PYTHONPATH}"
+    exec "${TREX_PYTHON:-$here/../.venv/bin/python}" "$here/../macos/services.py" "$here/../macos/build/t-rex-64" "$@"
+  fi
+  if [[ "$batch" == true && "$astf" == true ]]; then
+    python="${TREX_PYTHON:-$here/../.venv/bin/python}"
+    export PYTHONPATH="$here/automation/trex_control_plane/interactive${PYTHONPATH:+:$PYTHONPATH}"
+    exec "$python" "$here/../macos/astf_batch.py" "$here/../macos/build/t-rex-64" "$@"
+  fi
+  exec "$here/../macos/build/t-rex-64" "$@"
+fi
+
 if [ "$(id -u)" != 0 ]; then
   echo 'Error: Please run as root (sudo etc.)'
   exit -1

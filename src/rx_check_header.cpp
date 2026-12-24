@@ -18,6 +18,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+#include <inttypes.h>
 #include "os_time.h"
 #include "rx_check_header.h"
 
@@ -32,6 +33,6 @@ void CRx_check_header::dump(FILE *fd){
     fprintf(fd,"  pkt_id     : %x \n",m_pkt_id);
     fprintf(fd,"  size       : %x \n",m_flow_size);
 
-    fprintf(fd,"  flow_id    : %lx \n",m_flow_id);
+    fprintf(fd,"  flow_id    : %" PRIx64 " \n",m_flow_id);
     fprintf(fd,"  flags      : %x \n",m_flags);
 }

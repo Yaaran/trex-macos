@@ -20,6 +20,7 @@ limitations under the License.
 */
 
 #include "utl_offloads.h"
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,10 @@ void check_offloads(const struct rte_eth_dev_info *dev_info, const struct rte_et
 
 
     if ( !success ) {
+#ifdef __APPLE__
+        throw std::runtime_error("Unsupported port offloads");
+#else
         exit(1);
+#endif
     }
 }

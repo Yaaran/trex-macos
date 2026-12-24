@@ -11,6 +11,7 @@ import importlib.util
 import sys
 import argparse
 import os
+import shlex
 import traceback
 
 
@@ -50,34 +51,32 @@ class PluginsManager:
 
 
     def print_err(self, msg):
-        print(bold(msg))
+        print(bold(str(msg)))
 
 
     def _unload_plugin(self, names = None):
-        try:
-            if names:
-                names = listify(names)
-            else:
-                names = list(self.loaded_plugins.keys())
-            if not names:
-                return
-            self.client.logger.pre_cmd('Unloading plugin%s: %s' % ('s' if len(names) > 1 else '', ', '.join(names)))
-            for name in names:
-                if name not in self.loaded_plugins:
-                    self.err('Plugin "%s" is not loaded' % name)
-
-                if self.plugins_subparsers.has_parser(name):
-                    self.plugins_subparsers.remove_parser(name)
-                try:
-                    self.loaded_plugins[name].plugin_unload()
-                except Exception as e:
-                    self.err('Error unloading plugin "%s": %s' % (name, e))
-                del self.loaded_plugins[name]
-        except BaseException as e:
-            self.client.logger.post_cmd(False)
-            self.print_err(e)
-            return RC_ERR()
-        self.client.logger.post_cmd(True)
+        names = listify(names) if names else list(self.loaded_plugins)[::-1]
+        if not names:
+            return RC_OK()
+        self.client.logger.pre_cmd('Unloading plugin%s: %s' % ('s' if len(names) > 1 else '', ', '.join(names)))
+        errors = []
+        for name in names:
+            plugin = self.loaded_plugins.pop(name, None)
+            if plugin is None:
+                errors.append('Plugin "%s" is not loaded' % name)
+                continue
+            if self.plugins_subparsers.has_parser(name):
+                self.plugins_subparsers.remove_parser(name)
+            try:
+                plugin.plugin_unload()
+            except Exception as e:
+                # One failed cleanup must not strand another plugin's writer.
+                errors.append('Error unloading plugin "%s": %s' % (name, e))
+        self.client.logger.post_cmd(not errors)
+        if errors:
+            message = '\n'.join(errors)
+            self.print_err(message)
+            return RC_ERR(message)
         return RC_OK()
 
 
@@ -141,9 +140,6 @@ class PluginsManager:
                     args = func.__code__.co_varnames[:arg_count]
                     if args[0] == 'self':
                         args = args[1:]
-                    if not func.__code__.__doc__:
-                        return
-
                     s = subparsers.add_parser(attr[3:], description = descr, help = descr)
                     for arg in args:
                         if arg not in plugin_obj._args:
@@ -156,8 +152,8 @@ class PluginsManager:
                 help = plugin_obj.plugin_description(),
                 add_help = False)
         except BaseException as e:
-            import traceback
-            traceback.print_exc()
+            # plugin_load() may already have acquired resources.
+            plugin_obj.plugin_unload()
             self.err('Could not create parser of plugin "%s", error: %s' % (name,e))
 
         self.loaded_plugins[name] = plugin_obj
@@ -169,14 +165,18 @@ class PluginsManager:
             line = '-h'
 
         try:
-            opts = self.plugins_parser.parse_args(line.split(), default_ports = [])
+            # Preserve quoted literals such as BIRD's interface next hops.
+            opts = self.plugins_parser.parse_args(shlex.split(line, posix=False), default_ports = [])
         except TRexConsoleNoAction:
-            return
-        except TRexConsoleError:
-            return
+            return RC_OK()
+        except TRexConsoleError as e:
+            return RC_ERR(e.brief())
+        except (ValueError, TRexError) as e:
+            self.print_err(e)
+            return RC_ERR(str(e))
 
         if not opts:
-            return
+            return RC_ERR('Invalid plugin arguments')
 
         if opts.plugins_command == 'show':
             plugins = self._get_plugins()
@@ -194,7 +194,7 @@ class PluginsManager:
             if plugin_name in self.loaded_plugins:
                 rc = self._unload_plugin([plugin_name])
                 if not rc:
-                    return
+                    return rc
 
             try:
                 reserved_names = ('show', 'load', 'unload')
@@ -205,13 +205,14 @@ class PluginsManager:
                 self.client.logger.pre_cmd('Loading plugin: %s' % plugin_name)
                 self.client.logger.post_cmd(False)
                 self.print_err(e)
+                return RC_ERR(str(e))
             else:
                 self.client.logger.pre_cmd('Loading plugin: %s' % plugin_name)
                 self.client.logger.post_cmd(True)
 
 
         elif opts.plugins_command == 'unload':
-            self._unload_plugin(opts.plugin_name)
+            return self._unload_plugin(opts.plugin_name)
 
         elif opts.plugins_command in self.loaded_plugins:
             plugin_name = opts.plugins_command
@@ -220,18 +221,22 @@ class PluginsManager:
                 parser = self.plugins_subparsers.get_parser(plugin_name)
                 assert parser, 'Internal error, could not find parser for plugin %s' % plugin_name
                 parser.print_help()
-                return
+                return RC_OK()
             func = getattr(plugin, 'do_%s' % (opts.subparser_command))
             del opts.plugins_command
             del opts.subparser_command
 
             try:
-                func(**vars(opts))
-            except TRexError as e:
-                self.client.logger.debug(traceback.format_exc())
-                self.print_err('%s\n' % e)
+                rc = func(**vars(opts))
+                if isinstance(rc, RC):
+                    return rc
             except Exception as e:
-                self.client.logger.error(traceback.format_exc())
+                self.client.logger.debug(traceback.format_exc())
+                message = e.brief() if isinstance(e, TRexError) else str(e)
+                self.print_err(message)
+                return RC_ERR(message)
+
+        return RC_OK()
 
 
     def complete_plugins(self, text, line, start_index, end_index):

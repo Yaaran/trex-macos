@@ -21,6 +21,7 @@
 
 #include "bp_sim.h"
 #include "trex_pkt.h"
+#include <algorithm>
 #include <assert.h>
 
 
@@ -36,13 +37,18 @@
  * @return uint8_t* 
  */
 void mbuf_to_buffer(uint8_t *dest, const rte_mbuf_t *m) {
-    
-    int index = 0;
-    for (const rte_mbuf_t *it = m; it != NULL; it = it->next) {
+    mbuf_to_buffer(dest, m, rte_pktmbuf_pkt_len(m));
+}
+
+uint32_t mbuf_to_buffer(uint8_t *dest, const rte_mbuf_t *m, uint32_t caplen) {
+    uint32_t index = 0;
+    for (const rte_mbuf_t *it = m; it != NULL && index < caplen; it = it->next) {
         const uint8_t *src = rte_pktmbuf_mtod(it, const uint8_t *);
-        memcpy(dest + index, src, it->data_len);
-        index += it->data_len;
+        uint32_t len = std::min<uint32_t>(it->data_len, caplen - index);
+        memcpy(dest + index, src, len);
+        index += len;
     }
+    return index;
 }
 
 
@@ -75,14 +81,11 @@ rte_mbuf_t * duplicate_mbuf(const rte_mbuf_t *m, uint8_t port_id) {
  * TRex packet
  * 
  *************************************/
-TrexPkt::TrexPkt(const rte_mbuf_t *m, int port, origin_e origin, uint64_t index) {
-
-    /* allocate buffer */
-    m_size = m->pkt_len;
-    m_raw = new uint8_t[m_size];
-
-    /* copy data */
-    mbuf_to_buffer(m_raw, m);
+TrexPkt::TrexPkt(const rte_mbuf_t *m, int port, origin_e origin, uint64_t index, uint16_t snaplen) {
+    m_wirelen = rte_pktmbuf_pkt_len(m);
+    uint32_t caplen = snaplen ? std::min<uint32_t>(snaplen, m_wirelen) : m_wirelen;
+    m_raw = new uint8_t[caplen];
+    m_size = mbuf_to_buffer(m_raw, m, caplen);
 
     /* generate a packet timestamp */
     m_timestamp = now_sec();
@@ -93,6 +96,7 @@ TrexPkt::TrexPkt(const rte_mbuf_t *m, int port, origin_e origin, uint64_t index)
 }
 
 TrexPkt::TrexPkt(const TrexPkt &other) {
+    m_wirelen = other.m_wirelen;
     m_size = other.m_size;
     m_raw = new uint8_t[m_size];
     memcpy(m_raw, other.m_raw, m_size);
@@ -136,11 +140,12 @@ TrexPktBuffer::~TrexPktBuffer() {
  * packet will be copied to an internal object
  */
 void 
-TrexPktBuffer::push(const rte_mbuf_t *m, int port, TrexPkt::origin_e origin, uint64_t pkt_index) {
+TrexPktBuffer::push(const rte_mbuf_t *m, int port, TrexPkt::origin_e origin,
+                    uint64_t pkt_index, uint16_t snaplen) {
     
     /* if full - decide by the policy */
     if (is_full()) {
-        if (m_mode == MODE_DROP_HEAD) {
+        if (m_mode == MODE_DROP_HEAD && !is_empty()) {
             delete pop();
         } else {
             /* drop the tail (current packet) */
@@ -148,7 +153,7 @@ TrexPktBuffer::push(const rte_mbuf_t *m, int port, TrexPkt::origin_e origin, uin
         }
     }
 
-    push_internal(new TrexPkt(m, port, origin, pkt_index));
+    push_internal(new TrexPkt(m, port, origin, pkt_index, snaplen));
 }
 
 /**
@@ -159,7 +164,7 @@ void
 TrexPktBuffer::push(const TrexPkt *pkt, uint64_t pkt_index) {
     /* if full - decide by the policy */
     if (is_full()) {
-        if (m_mode == MODE_DROP_HEAD) {
+        if (m_mode == MODE_DROP_HEAD && !is_empty()) {
             delete pop();
         } else {
             /* drop the tail (current packet) */

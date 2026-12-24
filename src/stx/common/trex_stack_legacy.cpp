@@ -28,7 +28,8 @@
 *            CStackLegacy              *
 ***************************************/
 
-CStackLegacy::CStackLegacy(RXFeatureAPI *api, CRXCoreIgnoreStat *ignore_stats) : CStackBase(api, ignore_stats) {
+CStackLegacy::CStackLegacy(RXFeatureAPI *api, CRXCoreIgnoreStat *ignore_stats) :
+    CStackBase(api, ignore_stats), m_next_grat_arp_sec(0) {
     debug("Legacy stack ctor");
 }
 
@@ -192,14 +193,16 @@ void CStackLegacy::handle_arp(RXPktParser &parser) {
 }
 
 bool CStackLegacy::is_grat_active() {
-    return m_port_node->get_src_ip4().size() && !m_port_node->is_loopback() && m_port_node->is_dst_mac_valid();
+    return CGlobalInfo::m_options.m_arp_ref_per && m_port_node->get_src_ip4().size() &&
+           !m_port_node->is_loopback() && m_port_node->is_dst_mac_valid();
 }
 
 uint16_t CStackLegacy::handle_tx(uint16_t limit) {
     uint16_t sent = 0;
 
     if ( is_grat_active() && now_sec() >= m_next_grat_arp_sec ) {
-        m_next_grat_arp_sec += (double)CGlobalInfo::m_options.m_arp_ref_per;
+        // Do not send a backlog of refreshes after a long inactive period.
+        m_next_grat_arp_sec = now_sec() + CGlobalInfo::m_options.m_arp_ref_per;
         debug("Sending GARP");
         send_grat_arp();
         sent++;

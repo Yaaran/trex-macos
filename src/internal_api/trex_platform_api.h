@@ -62,6 +62,9 @@ public:
         uint8_t         hw_macaddr[6];
         std::string     pci_addr;
         int             numa_node;
+#ifdef __APPLE__
+        std::string     loop_device;
+#endif
     };
 
     virtual uint32_t  get_port_count() const = 0;

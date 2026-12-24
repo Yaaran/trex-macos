@@ -22,6 +22,7 @@ limitations under the License.
 #include <stdexcept>
 #include <sstream>
 #include <fstream>
+#include <arpa/inet.h>
 
 #include <yaml-cpp/yaml.h>
 
@@ -108,8 +109,13 @@ void ClientCfgDirExt::set_resolved_macs(CManyIPInfo *pretest_result, uint16_t co
             }
             if (has_next_hop()) {
                 if (!pretest_result->lookup(m_next_hop + i, vlan, m_resolved_macs[i])) {
+#ifdef __APPLE__
+                    throw std::runtime_error("Failed resolving " + ip_to_str(m_next_hop + i) +
+                                             " on VLAN " + std::to_string(vlan));
+#else
                     fprintf(stderr, "Failed resolving ip:%x, vlan:%d - exiting\n", m_next_hop+i, vlan);
                     exit(1);
+#endif
                 }
             } else {
                 //??? handle ipv6
@@ -242,9 +248,14 @@ void ClientCfgDB::get_entry_list(std::vector<ClientCfgCompactEntry *> &ret) {
             assert(m_tg != NULL);
             result = m_tg->find_port(cfg.m_ip_start, cfg.m_ip_end, port);
             if (! result) {
+#ifdef __APPLE__
+                throw std::runtime_error("Invalid client configuration range " + ip_to_str(cfg.m_ip_start) +
+                                         " - " + ip_to_str(cfg.m_ip_end));
+#else
                 fprintf(stderr, "Error in client config range %s - %s.\n"
                         , ip_to_str(cfg.m_ip_start).c_str(), ip_to_str(cfg.m_ip_end).c_str());
-                    exit(-1);
+                exit(-1);
+#endif
             }
             if (port == UINT8_MAX) {
                 // if port not found, it means this adderss is not needed. Don't try to resolve.
@@ -348,6 +359,16 @@ void ClientCfgDB::load_from_topo(const TopoMngr *topomngr) {
 
                     cdir.set_src_mac_addr(src_mac);
                     vlan = vif.get_vlan();
+                    group.m_topo.outer_vlan = vif.get_outer_vlan();
+                    group.m_topo.outer_tpid = vif.get_outer_tpid();
+                    if (vif.ipv6_only()) {
+                        struct in6_addr addr;
+                        if (inet_pton(AF_INET6, vif.get_src_ipv6().c_str(), &addr) != 1 ||
+                            IN6_IS_ADDR_UNSPECIFIED(&addr) || IN6_IS_ADDR_MULTICAST(&addr))
+                            build_err("Invalid IPv6-only client address: " + vif.get_src_ipv6());
+                        group.m_topo.ipv6_only = true;
+                        memcpy(group.m_topo.prefix, &addr, sizeof(group.m_topo.prefix));
+                    }
                 } else {
                     vlan = CGlobalInfo::m_options.m_ip_cfg[trex_port].get_vlan();
                 }
@@ -363,8 +384,8 @@ void ClientCfgDB::load_from_topo(const TopoMngr *topomngr) {
                 }
                 cdir.set_dst_mac_addr(dst_mac);
 
-                //group.dump(stdout);
-                m_groups[group.m_ip_start] = group;
+                if (!m_groups.emplace(group.m_ip_start, group).second)
+                    build_err("Duplicate ASTF client key: " + gw.get_start());
             }
         }
     }
@@ -403,7 +424,8 @@ ClientCfgDB::parse_single_group(YAMLParserWrapper &parser, const YAML::Node &nod
     parse_dir(parser, resp, group.m_cfg.m_responder);
 
 
-    group.m_count = parser.parse_uint(node, "count", 0, UINT64_MAX, 1);
+    // assign() folds offsets modulo count, stored in a uint32_t.
+    group.m_count = parser.parse_uint(node, "count", 1, UINT32_MAX, 1);
 
     /* add to map with copying */
     m_groups[group.m_ip_start] = group;

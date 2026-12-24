@@ -305,6 +305,7 @@ void CTRexExtendedDriverAzure::update_configuration(port_cfg_t * cfg){
 }
 
 
+#ifndef __APPLE__
 #include "net/bonding/rte_eth_bond.h"
 
 CTRexExtendedDriverBonding::CTRexExtendedDriverBonding(){
@@ -392,3 +393,4 @@ int CTRexExtendedDriverBonding::verify_fw_ver(tvpid_t tvpid){
     }
     return 0;
 }
+#endif

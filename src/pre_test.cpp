@@ -32,6 +32,7 @@
 #include "pkt_gen.h"
 #include "pre_test.h"
 #include "utl_mbuf.h"
+#include <stdexcept>
 
 CPretestOnePortInfo::CPretestOnePortInfo() {
     m_state = RESOLVE_NOT_NEEDED;
@@ -202,6 +203,18 @@ bool CPretestOnePortInfo::resolve_needed() {
     return false;
 }
 
+// A rejected packet still belongs to the caller. On Darwin, let the
+// startup handler stop the ports before releasing the EAL.
+[[noreturn]] static void arp_send_failed(rte_mbuf_t *unsent) {
+    if (unsent)
+        rte_pktmbuf_free(unsent);
+#ifdef __APPLE__
+    throw std::runtime_error("Pre-test ARP transmission failed");
+#else
+    exit(1);
+#endif
+}
+
 void CPretestOnePortInfo::send_arp_req_all() {
     for (std::vector<COneIPInfo *>::iterator it = m_dst_info.begin(); it != m_dst_info.end(); ++it) {
         rte_mbuf_t *m[1];
@@ -214,16 +227,18 @@ void CPretestOnePortInfo::send_arp_req_all() {
         m[0] = CGlobalInfo::pktmbuf_alloc_small_by_port(m_port_id);
         if ( unlikely(m[0] == 0) )  {
             fprintf(stderr, "ERROR: Could not allocate mbuf for sending ARP to port:%d\n", m_port_id);
-            exit(1);
+            arp_send_failed(nullptr);
         }
 
         uint8_t *p = (uint8_t *)rte_pktmbuf_append(m[0], (*it)->get_arp_req_len());
+        if (unlikely(!p))
+            arp_send_failed(m[0]);
         // We need source on the same VLAN of the dest in order to send
         COneIPInfo *sip = get_src((*it)->get_vlan(), (*it)->ip_ver());
         if (sip == NULL) {
             fprintf(stderr, "Failed finding matching source for - ");
             (*it)->dump(stderr);
-            exit(1);
+            arp_send_failed(m[0]);
         }
         (*it)->fill_arp_req_buf(p, m_port_id, sip);
 
@@ -238,7 +253,7 @@ void CPretestOnePortInfo::send_arp_req_all() {
         num_sent = m_port->tx_burst(0, m, 1);
         if (num_sent < 1) {
             fprintf(stderr, "Failed sending ARP to port:%d\n", m_port_id);
-            exit(1);
+            arp_send_failed(m[0]);
         } else {
             m_stats.m_tx_arp++;
         }
@@ -258,10 +273,12 @@ void CPretestOnePortInfo::send_grat_arp_all() {
         m[0] = CGlobalInfo::pktmbuf_alloc_small_by_port(m_port_id);
         if ( unlikely(m[0] == 0) )  {
             fprintf(stderr, "ERROR: Could not allocate mbuf for sending grat ARP on port:%d\n", m_port_id);
-            exit(1);
+            arp_send_failed(nullptr);
         }
 
         uint8_t *p = (uint8_t *)rte_pktmbuf_append(m[0], (*it)->get_grat_arp_len());
+        if (unlikely(!p))
+            arp_send_failed(m[0]);
         (*it)->fill_grat_arp_buf(p);
 
 
@@ -273,7 +290,7 @@ void CPretestOnePortInfo::send_grat_arp_all() {
         num_sent = m_port->tx_burst(0, m, 1);
         if (num_sent < 1) {
             fprintf(stderr, "Failed sending grat ARP on port:%d\n", m_port_id);
-            exit(1);
+            arp_send_failed(m[0]);
         } else {
             m_stats.m_tx_arp++;
         }

@@ -1,5 +1,16 @@
 #!/bin/bash
 
+if [[ $(uname -s) == Darwin ]]; then
+    here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+    python="${TREX_PYTHON:-$here/../.venv/bin/python}"
+    if ! command -v "$python" >/dev/null; then
+        echo "Set up the Python 3.11 environment in macos/README.md or set TREX_PYTHON." >&2
+        exit 1
+    fi
+    export PYTHONPATH="$here/automation/trex_control_plane/interactive${PYTHONPATH:+:$PYTHONPATH}"
+    exec "$python" -m trex.console.trex_console "$@"
+fi
+
 INPUT_ARGS=$@
 
 source find_python.sh

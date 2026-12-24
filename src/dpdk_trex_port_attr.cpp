@@ -33,8 +33,14 @@ DpdkTRexPortAttr::DpdkTRexPortAttr(uint8_t tvpid, uint8_t repid, bool is_virtual
     flag_is_virtual = is_virtual;
     int tmp;
     flag_is_fc_change_supported = fc_change_allowed && (get_flow_ctrl(tmp) != -ENOTSUP);
+#ifdef __APPLE__
+    // Do not change the NIC state when discovering capabilities.
+    flag_is_led_change_supported = false;
+    flag_is_link_change_supported = false;
+#else
     flag_is_led_change_supported = (set_led(true) != -ENOTSUP);
     flag_is_link_change_supported = (set_link_up(true) != -ENOTSUP);
+#endif
     flag_is_prom_change_supported = is_prom_allowed;
     flag_is_vxlan_fs_supported = is_vxlan_fs_allowed;
     flag_is_ieee1588_supported = is_ieee1588_allowed;
@@ -58,6 +64,10 @@ void DpdkTRexPortAttr::update_description(){
     envvar = getenv(pci_envvar_name.c_str());
     if (envvar) {
         intf_info_st.description = envvar;
+#ifdef __APPLE__
+    } else if (m_dev_info.driver_name) {
+        intf_info_st.description = m_dev_info.driver_name;
+#endif
     } else {
         intf_info_st.description = "Unknown";
     }
@@ -107,42 +117,43 @@ void DpdkTRexPortAttr::reset_xstats() {
     rte_eth_xstats_reset(m_repid);
 }
 
+// DPDK returns a larger count if the table grew, or a negative error
+// even after a successful size query. Keep both sides of the comparison signed.
+template <typename Stat, typename Read>
+static int read_xstats(uint16_t port, vector<Stat> &buffer, Read read) {
+    int capacity = 0;
+    for (;;) {
+        int count = read(port, capacity ? buffer.data() : nullptr, capacity);
+        if (count <= capacity) {
+            return count;
+        }
+        buffer.resize(count);
+        capacity = count;
+    }
+}
+
 int DpdkTRexPortAttr::get_xstats_values(xstats_values_t &xstats_values) {
-    int size = rte_eth_xstats_get(m_repid, NULL, 0);
+    int size = read_xstats(m_repid, xstats_values_tmp, rte_eth_xstats_get);
     if (size < 0) {
         return size;
     }
-
-    do {
-        xstats_values_tmp.resize(size);
-        xstats_values.resize(size);
-        size = rte_eth_xstats_get(m_repid, xstats_values_tmp.data(), size);
-    } while (size > xstats_values_tmp.size());
-
-    if (size < 0) {
-        return size;
-    }
+    xstats_values.resize(size);
     for (int i=0; i<size; i++) {
-        xstats_values[xstats_values_tmp[i].id] = xstats_values_tmp[i].value;
+        const auto &stat = xstats_values_tmp[i];
+        if (stat.id >= xstats_values.size()) {
+            return -EIO;
+        }
+        xstats_values[stat.id] = stat.value;
     }
     return 0;
 }
 
 int DpdkTRexPortAttr::get_xstats_names(xstats_names_t &xstats_names){
-    int size = rte_eth_xstats_get_names(m_repid, NULL, 0);
+    int size = read_xstats(m_repid, xstats_names_tmp, rte_eth_xstats_get_names);
     if (size < 0) {
         return size;
     }
-
-    do {
-        xstats_names_tmp.resize(size);
-        xstats_names.resize(size);
-        size = rte_eth_xstats_get_names(m_repid, xstats_names_tmp.data(), size);
-    } while (size > xstats_names_tmp.size());
-
-    if (size < 0) {
-        return size;
-    }
+    xstats_names.resize(size);
     for (int i=0; i<size; i++) {
         xstats_names[i] = xstats_names_tmp[i].name;
     }
@@ -170,7 +181,7 @@ bool fill_pci_dev(struct rte_eth_dev_info *dev_info, struct rte_pci_device* pci_
         const struct rte_bus *bus = nullptr;
         bus = rte_bus_find_by_device(dev_info->device);
         if ( bus && !strcmp(bus->name, "pci") ) {
-            *pci_dev = *RTE_DEV_TO_PCI(dev_info->device);
+            *pci_dev = *container_of(dev_info->device, struct rte_pci_device, device);
             return true;
         }
     }

@@ -100,6 +100,7 @@ bool LibPCapReader::Create(char * name, int loops)
  */
 bool LibPCapReader::init()
 {
+    m_read_error = false;
 	packet_file_header_t header;
 	memset(&header,0,sizeof(packet_file_header_t));
     size_t n = fread(&header,1,sizeof(packet_file_header_t),m_file_handler);
@@ -125,6 +126,8 @@ bool LibPCapReader::init()
 		return false;
 	}
 
+    const uint32_t linktype = m_is_flip ? PAL_NTOHL(header.linktype) : header.linktype;
+    m_ethernet = (linktype & 0xffff) == 1;
 	m_is_valid = true;
 	return true;
 }
@@ -159,6 +162,7 @@ bool LibPCapReader::ReadPacket(CCapPktRaw *lpPacket)
    }
    int n = fread(&pkt_header,1,sizeof(sf_pkthdr_t),m_file_handler);
    if (n < sizeof(sf_pkthdr_t)) {
+       m_read_error = n != 0 || ferror(m_file_handler);
 	   return false;
    }
 
@@ -167,10 +171,15 @@ bool LibPCapReader::ReadPacket(CCapPktRaw *lpPacket)
    }
    if (pkt_header.caplen > READER_MAX_PACKET_SIZE) {
        /* cannot read this packet */
+       m_read_error = true;
        printf("WARNING: packet is too big (%dB), max allowed is %dB. Stopping to read current pcap\n", pkt_header.caplen, READER_MAX_PACKET_SIZE);
        return false;
    }
 
+   if (pkt_header.len > UINT16_MAX || pkt_header.ts.msec >= 1000000000U / m_time_unit) {
+       m_read_error = true;
+       return false;
+   }
    lpPacket->pkt_len = fread(lpPacket->raw,1,pkt_header.caplen,m_file_handler);
    lpPacket->actual_pkt_len = pkt_header.len;
 
@@ -178,6 +187,7 @@ bool LibPCapReader::ReadPacket(CCapPktRaw *lpPacket)
    lpPacket->time_nsec = pkt_header.ts.msec*m_time_unit;
 
    if (lpPacket->pkt_len < pkt_header.caplen || lpPacket->pkt_len > lpPacket->actual_pkt_len) {
+       m_read_error = true;
        lpPacket->pkt_len = 0;
 	   return false;
    }

@@ -24,7 +24,7 @@ limitations under the License.
 #include <stdio.h>
 #include <stdint.h>
 #include "os_time.h"
-#include <rte_atomic.h>
+#include <atomic>
 #include <rte_spinlock.h>
 #include <string>
 #include <stdexcept>
@@ -57,10 +57,10 @@ private:
     void throw_err();
 
 private:
-    rte_atomic32_t m_atomic;
+    std::atomic<int32_t> m_atomic;
     uint16_t       m_max_ids;
     double         m_timeout_sec;
-    uint8_t *      m_arr;
+    std::atomic<uint8_t> *m_arr;
 
 };
 

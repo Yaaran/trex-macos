@@ -1377,7 +1377,9 @@ class ASTFClient(STLClient):
                     | * Python
         '''
 
-        if os.path.exists(filename):
+        if not filename.endswith(('.py', '.json', '.yaml')):
+            raise TRexError('Saved filename should be .py or .json or .yaml')
+        if os.path.lexists(filename):
             if os.path.islink(filename) or not os.path.isfile(filename):
                 raise TRexError("Given path exists and it's not a file!")
             sys.stdout.write('\nFilename %s already exists, overwrite? (y/N) ' % filename)
@@ -1393,12 +1395,9 @@ class ASTFClient(STLClient):
             elif filename.endswith('.yaml'):
                 self.ctx.logger.pre_cmd('Saving topology to YAML: %s' % filename)
                 code = self.topo_mngr.to_yaml()
-            elif filename.endswith('.py'):
+            else:
                 self.ctx.logger.pre_cmd('Saving topology to Python script: %s' % filename)
                 code = self.topo_mngr.to_code()
-            else:
-                self.ctx.logger.error('Saved filename should be .py or .json or .yaml')
-                return
 
             with open(filename, 'w') as f:
                 f.write(code)
@@ -1951,7 +1950,7 @@ class ASTFClient(STLClient):
             self.topo_resolve(opts.ports_no_default)
 
         elif opts.command == 'show' or not opts.command:
-            self.topo_show(opts.ports_no_default)
+            self.topo_show(getattr(opts, 'ports_no_default', None))
             return False
 
         elif opts.command == 'clear':

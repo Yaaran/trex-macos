@@ -19,6 +19,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+#include <array>
 #include <map>
 #include <stdint.h>
 #include <sys/socket.h>
@@ -236,7 +237,7 @@ inline bool operator!= (const COneIPv6Info& lhs, const COneIPv6Info& rhs){ retur
 
 typedef std::map<CIpVlan, COneIPv4Info> ip_vlan_to_many_ip_t;
 typedef std::map<CIpVlan, COneIPv4Info>::const_iterator ip_vlan_to_many_ip_iter_t;
-typedef std::map<std::pair<uint16_t[8], uint16_t>, COneIPv6Info> ipv6_vlan_to_many_ipv6_t;
+typedef std::map<std::pair<std::array<uint16_t, 8>, uint16_t>, COneIPv6Info> ipv6_vlan_to_many_ipv6_t;
 
 class CManyIPInfo {
  public:

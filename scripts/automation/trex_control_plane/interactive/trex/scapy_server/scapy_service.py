@@ -7,6 +7,8 @@ from trex.stl.api import *
 from trex import stl
 
 import tempfile
+import ast
+import inspect
 import hashlib
 import base64
 import numbers
@@ -571,13 +573,18 @@ class Scapy_service(Scapy_service_api):
                     data_base64 = expr.get('base64')
                     if data_base64 is not None:
                         expr = base64.b64decode(data_base64).decode('UTF-8')
-                eval_globals = {}
-                modules = [scapy.all, scapy.layers.dns, scapy.layers.dhcp, scapy.layers.ipsec, scapy.layers.netflow,
-                           scapy.layers.sctp, scapy.layers.tftp, scapy.contrib.mpls, scapy.contrib.igmp,
-                           scapy.contrib.igmpv3]
-                for module in modules:
-                   eval_globals.update(module.__dict__)
-                res = eval(expr, eval_globals)
+                if sys.platform == 'darwin':
+                    # The local editor can pass literal lists, tuples and
+                    # values, but cannot run Python through a packet field.
+                    res = ast.literal_eval(expr)
+                else:
+                    eval_globals = {}
+                    modules = [scapy.all, scapy.layers.dns, scapy.layers.dhcp, scapy.layers.ipsec, scapy.layers.netflow,
+                               scapy.layers.sctp, scapy.layers.tftp, scapy.contrib.mpls, scapy.contrib.igmp,
+                               scapy.contrib.igmpv3]
+                    for module in modules:
+                        eval_globals.update(module.__dict__)
+                    res = eval(expr, eval_globals)
                 #TCP options fix
                 if is_python(3) and type(res) is list:
                     for i, t in enumerate(res):
@@ -804,16 +811,18 @@ class Scapy_service(Scapy_service_api):
             for f in dir(Scapy_service):
                 if f[0]=='_':
                     continue
-                if inspect.ismethod(eval('Scapy_service.'+f)):
-                    param_list = inspect.getargspec(eval('Scapy_service.'+f))[0]
+                method = getattr(self, f)
+                if inspect.ismethod(method):
+                    getargs = inspect.getfullargspec if is_python(3) else inspect.getargspec
+                    param_list = getargs(method).args
                     del param_list[0] #deleting the parameter "self" that appears in every method 
                                       #because the server automatically operates on an instance,
                                       #and this can cause confusion
                     methods[f] = (len(param_list), param_list)
             return methods
-        if method_name in dir(Scapy_service):
-            return True
-        return False
+        return (isinstance(method_name, str if is_python(3) else basestring)
+                and not method_name.startswith('_')
+                and inspect.ismethod(getattr(self, method_name, None)))
 
     def _generate_version_hash(self,v_major,v_minor):
         v_for_hash = v_major+v_minor+v_major+v_minor
@@ -1096,7 +1105,7 @@ class Scapy_service(Scapy_service_api):
             return ""
         f  = os.path.join(self.scapy_service_dir, f)
         with open(f, 'r') as content_file:
-            content = base64.b64encode(str_to_bytes(content_file.read()))
+            content = bytes_to_b64(str_to_bytes(content_file.read()))
         return content
 
 

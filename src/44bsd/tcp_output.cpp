@@ -187,10 +187,10 @@ static inline int _tcp_build_cpkt(CPerProfileCtx * pctx,
             if (!ftp->is_tunnel_aware()){
                 INC_STAT(pctx, tp->m_flow->m_tg_id, tcps_notunnel);
             }
-            pkt.m_buf->dynfield_ptr = ftp->m_tunnel_ctx;
+            trex_mbuf_tunnel(pkt.m_buf) = ftp->m_tunnel_ctx;
         } else {
             //add the server tunnel ctx, works in gtpu-loopback mode
-            pkt.m_buf->dynfield_ptr = ftp->m_tunnel_ctx;
+            trex_mbuf_tunnel(pkt.m_buf) = ftp->m_tunnel_ctx;
         }
      }
 

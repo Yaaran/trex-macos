@@ -22,7 +22,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <stdint.h>
+#include <inttypes.h>
 #include <string>
 #include <vector>
 #include <stdio.h>
@@ -272,7 +272,7 @@ public:
     }
 
     virtual void dump_val(FILE *fd){
-        fprintf(fd," %15lu ",*m_p);
+        fprintf(fd," %15" PRIu64 " ",*m_p);
     }
 
     virtual std::string dump_as_json(bool last){

@@ -22,6 +22,7 @@ limitations under the License.
 #include "bp_sim.h"
 
 #include "trex_port.h"
+#include "trex_capture.h"
 #include "trex_stl_dp_core.h"
 #include "trex_stl_stream_node.h"
 #include "trex_stl_stream.h"
@@ -1271,6 +1272,12 @@ bool TrexStatelessDpCore::rx_for_idle(void){
 }
 
 bool TrexStatelessDpCore::is_hot_state() {
+#ifdef __APPLE__
+    // Thunderbolt has no RX interrupts. Sleeping between polls stalls the
+    // peer even when this worker has no local streams to transmit.
+    if (m_need_to_rx)
+        return true;
+#endif
     return is_feature_set(LATENCY) || is_feature_set(CAPTURE) || is_feature_set(TPG);
 }
 void TrexStatelessDpCore::rx_handle_packet(int dir,
@@ -1281,6 +1288,11 @@ void TrexStatelessDpCore::rx_handle_packet(int dir,
     _rx_handle_packet(dir,m,is_idle,drop);
 
     if (drop) {
+        // Redirected packets are recorded by RXPortManager. Ordinary STL
+        // traffic ends here, even when a capture is active on this queue.
+        if (unlikely(is_feature_set(CAPTURE))) {
+            TrexCaptureMngr::getInstance().handle_pkt_rx_dp(m, port_id);
+        }
         rte_pktmbuf_free(m);
     }else{
         /* redirect to rx core */

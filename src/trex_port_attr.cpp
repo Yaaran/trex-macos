@@ -24,7 +24,12 @@ TRexPortAttr::get_rx_filter_mode() const {
     case RX_FILTER_MODE_ALL:
         return "all";
     case RX_FILTER_MODE_HW:
+#if defined(__APPLE__) && defined(RTE_DPDK)
+        // The Darwin adapter always runs the normal filter in software.
+        return "sw";
+#else
         return "hw";
+#endif
     default:
         assert(0);
     }

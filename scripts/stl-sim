@@ -1,5 +1,11 @@
 #!/bin/bash
 
+if [[ $(uname -s) == Darwin ]]; then
+    here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+    export PYTHONPATH="$here/automation/trex_control_plane/interactive${PYTHONPATH:+:$PYTHONPATH}"
+    exec "${TREX_PYTHON:-$here/../.venv/bin/python}" -m trex.stl.trex_stl_sim -p "$here/../macos/build" "$@"
+fi
+
 INPUT_ARGS=$@
 
 source find_python.sh

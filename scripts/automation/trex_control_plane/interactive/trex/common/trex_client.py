@@ -1,10 +1,13 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import traceback
 import re
 import os
+import shutil
 import signal
 import inspect
+import subprocess
 import sys
+import tempfile
 import time
 import base64
 import random
@@ -1036,20 +1039,23 @@ class TRexClient(object):
 
         # create a PCAP file
         if write_to_file:
-            save_dir = os.path.dirname(output)
+            save_dir = os.path.dirname(output) or '.'
             if not os.path.isdir(save_dir):
                 raise TRexError('Requested path is not a directory: %s' % save_dir)
             try:
-                writer = RawPcapWriter(output, linktype = 1)
+                with closing(RawPcapWriter(output, linktype=1)) as writer:
+                    writer._write_header(None)
+                    self._fetch_capture_packets(capture_id, output, pkt_count, fetch_limit, snaplen, writer)
             except IOError as e:
-                raise TRexError('Could not open file %s: %s' % (output, e))
-            writer._write_header(None)
-        elif isinstance(output, list):
-            # clear the list
-            del output[:]
+                raise TRexError('Could not write file %s: %s' % (output, e))
+        else:
+            if isinstance(output, list):
+                del output[:]
+            self._fetch_capture_packets(capture_id, output, pkt_count, fetch_limit, snaplen)
+        self.ctx.logger.post_cmd(RC_OK())
 
+    def _fetch_capture_packets(self, capture_id, output, pkt_count, fetch_limit, snaplen, writer=None):
         pending = pkt_count
-        rc = RC_OK()
 
         # to check if endpoint flush is stalled
         flush_stall = 0
@@ -1086,15 +1092,11 @@ class TRexClient(object):
 
                 pkt['binary'] = base64.b64decode(pkt['binary'])
 
-                if write_to_file:
+                if writer is not None:
                     ts_sec, ts_usec = sec_split_usec(ts)
-                    wirelen = pkt.get('wirelen', None) if snaplen else None
-                    writer._write_packet(pkt['binary'], sec=ts_sec, usec=ts_usec, wirelen=wirelen)
+                    writer._write_packet(pkt['binary'], sec=ts_sec, usec=ts_usec, wirelen=pkt.get('wirelen'))
                 elif isinstance(output, list):
                     output.append(pkt)
-
-
-        self.ctx.logger.post_cmd(rc)
 
 
     @client_api('getter', True)
@@ -1228,7 +1230,7 @@ class TRexClient(object):
         self.ctx.logger.pre_cmd('Getting Utilization stats')
 
         # update and convert to dict
-        self.util_stats.update_sync(self.conn.rpc)
+        self._update_stats(self.util_stats)
         return self.util_stats.to_dict()
 
 
@@ -1253,7 +1255,7 @@ class TRexClient(object):
         # update and convert to dict
         xstats = self.ports[port_id].get_xstats()
 
-        xstats.update_sync(self.conn.rpc)
+        self._update_stats(xstats)
         return xstats.to_dict()
 
 
@@ -2424,6 +2426,27 @@ class TRexClient(object):
 
 
     @client_api('command', True)
+    def set_tx_routes(self, port, routes):
+        """Replace an acquired port's TX prefix-to-MAC mappings. [] clears them."""
+        self.psv.validate('set_tx_routes', [port])
+        if port not in self.get_acquired_ports():
+            raise TRexError('Acquire port %s before changing TX routes' % port)
+        rc = self._transmit('set_tx_routes', dict(port_id=port, handler=self.ports[port].handler,
+                                                  routes=routes))
+        if not rc:
+            raise TRexError(rc.err())
+        return rc.data()['count']
+
+    @client_api('getter', True)
+    def get_tx_routes(self, port):
+        """Read the current TX route snapshot, including its BIRD protocol names."""
+        self.psv.validate('get_tx_routes', [port])
+        rc = self._transmit('get_tx_routes', dict(port_id=port))
+        if not rc:
+            raise TRexError(rc.err())
+        return rc.data()['routes']
+
+    @client_api('command', True)
     def start_capture (self, tx_ports = None, rx_ports = None, limit = 1000, mode = 'fixed', bpf_filter = '', endpoint = "", snaplen = 0):
         """
             Starts a low rate packet capturing on the server
@@ -2482,7 +2505,7 @@ class TRexClient(object):
 
         validate_type('limit', limit, (int))
         if limit < 0:
-            raise TRexError("'limit' must be a non zero value")
+            raise TRexError("'limit' must be non-negative")
 
         if mode not in ('fixed', 'cyclic'):
             raise TRexError("'mode' must be either 'fixed' or 'cyclic'")
@@ -2514,17 +2537,53 @@ class TRexClient(object):
 
 
         
-    def endpoint_cb_rsync(self, output):
-        """ Return typical endpoint callback function with rsync """
+    def endpoint_cb_rsync(self, output, expected_size=None):
+        """Obtain a file endpoint locally or via rsync for a remote engine."""
         server = self.ctx.server
         user = self.ctx.username
 
         def cb(endpoint):
-            rc = 0
-            if endpoint.startswith('file:///'):
-                filepath = endpoint.split('file:///')[1]
-                rc = os.system('rsync %s@%s:%s %s' % (user, server, filepath, output))
-            return rc
+            prefix = 'file:///'
+            if not endpoint.startswith(prefix):
+                raise TRexError('Only a file endpoint can be copied to an output file')
+            source = endpoint[len(prefix):]
+            if not os.path.basename(source) or '\0' in source:
+                raise TRexError('Expected a capture filename')
+            dest = os.path.abspath(output)
+            if os.path.isdir(dest):
+                dest = os.path.join(dest, os.path.basename(source))
+            try:
+                # Preserve the last good output on a failed transfer and
+                # leave the stopped capture available for a second attempt.
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(dest), prefix='.trex-') as directory:
+                    if server in ('localhost', '127.0.0.1', '::1'):
+                        staged = os.path.join(directory, 'capture')
+                        if os.path.exists(dest) and os.path.samefile(source, dest):
+                            raise TRexError('Choose an output path different from the server capture file')
+                        shutil.copyfile(source, staged)
+                    else:
+                        # macOS openrsync joins remote arguments into a shell
+                        # command. Pass the filename only in the NUL-delimited
+                        # file list, including when it contains spaces or quotes.
+                        if '..' in source.split('/') or os.path.basename(source) == '.':
+                            raise TRexError('Use a remote capture path without parent directory references')
+                        host = '[%s]' % server if ':' in server and not server.startswith('[') else server
+                        remote = '%s@%s:%s' % (user, host, '/' if source.startswith('/') else '.')
+                        subprocess.run(['rsync', '--files-from=-', '--from0', '--no-relative',
+                                        '--', remote, directory + os.sep],
+                                       input=os.fsencode(source.lstrip('/')) + b'\0', check=True)
+                        staged = os.path.join(directory, os.path.basename(source))
+                        if os.path.islink(staged) or not os.path.isfile(staged):
+                            raise TRexError('Remote capture did not yield a regular file')
+                    received = os.path.getsize(staged)
+                    if expected_size is not None and received != expected_size:
+                        raise TRexError('Incomplete capture file: expected %d bytes, received %d' %
+                                        (expected_size, received))
+                    os.chmod(staged, 0o600)
+                    os.replace(staged, dest)
+            except (OSError, subprocess.CalledProcessError) as e:
+                raise TRexError('Could not save capture to %s: %s' % (output, e))
+            return 0
 
         return cb
 
@@ -2556,6 +2615,9 @@ class TRexClient(object):
                     in case capture_id started with 'endpoint' only
                     the API will wait for flush done and call 'endpoint_cb(endpoint)'
 
+            For file endpoints, a failed save leaves the stopped capture
+            available. Retry stop_capture with the same ID and a new path.
+
             :raises:
                 + :exe:'TRexError'
 
@@ -2581,19 +2643,25 @@ class TRexClient(object):
         # pkt count
         pkt_count = rc.data()['pkt_count']
 
-        endpoint = rc.data().get('endpoint', '')
-        if endpoint:
-            if type(output) is str and not endpoint_cb:
-                endpoint_cb = self.endpoint_cb_rsync(output)
-            if endpoint_cb:
-                output = []     # waiting for endpoint flush done
-
-        # fetch packets
-        if output is not None:
+        endpoint = rc.data().get('endpoint') or ''
+        if endpoint and (endpoint_cb or isinstance(output, str)):
+            self.fetch_capture_packets(capture_id, [], pkt_count)  # wait for endpoint flush
+        elif output is not None:
             self.fetch_capture_packets(capture_id, output, pkt_count)
 
-        if endpoint and callable(endpoint_cb):
-            endpoint_cb(endpoint)
+        if endpoint and (output is not None or endpoint_cb):
+            expected_size = None
+            if endpoint.startswith('file:///'):
+                status = self.get_capture_status().get(capture_id)
+                if not status:
+                    raise TRexError('Capture %d is no longer available' % capture_id)
+                if status['fetched'] != status['count']:
+                    raise TRexError('Capture %d has not finished writing to disk' % capture_id)
+                expected_size = status.get('stream_bytes')
+            if isinstance(output, str) and not endpoint_cb:
+                endpoint_cb = self.endpoint_cb_rsync(output, expected_size)
+            if endpoint_cb:
+                endpoint_cb(endpoint)
 
         # remove
         self.ctx.logger.pre_cmd("Removing PCAP capture {0} from server".format(capture_id))
@@ -2893,6 +2961,12 @@ class TRexClient(object):
         for port_id in listify_if_int(ports):
             if not self.ports[port_id].is_resolved():
                 self.ctx.logger.info(format_text('*** Warning - Port {0} destination is unresolved ***'.format(port_id), 'bold'))
+
+
+    def _update_stats(self, stats):
+        rc = stats.update_sync(self.conn.rpc)
+        if not rc:
+            raise TRexError(rc)
 
 
     def _get_stats_common (self, ports = None, sync_now = True, ext_stats = None):
@@ -3611,7 +3685,7 @@ class TRexClient(object):
     
     def _show_global_stats (self, buffer = sys.stdout):
 
-        self.global_stats.update_sync(self.conn.rpc)
+        self._update_stats(self.global_stats)
 
         table = self.global_stats.to_table()
         text_tables.print_table_with_header(table, table.title, buffer = buffer)
@@ -3625,7 +3699,9 @@ class TRexClient(object):
         port_stats = [self.ports[port_id].get_port_stats() for port_id in ports[:4]]
 
         # update in a batch
-        StatsBatch.update(port_stats, self.conn.rpc)
+        rc = StatsBatch.update(port_stats, self.conn.rpc)
+        if not rc:
+            raise TRexError(rc)
 
         tables = [stat.to_table() for stat in port_stats]
 
@@ -3652,7 +3728,9 @@ class TRexClient(object):
         port_xstats = [self.ports[port_id].get_port_xstats() for port_id in ports[:4]]
 
         # update in a batch
-        StatsBatch.update(port_xstats, self.conn.rpc)
+        rc = StatsBatch.update(port_xstats, self.conn.rpc)
+        if not rc:
+            raise TRexError(rc)
 
         # merge
         table = TRexTextTable.merge([stat.to_table(True) for stat in port_xstats],
@@ -3686,14 +3764,14 @@ class TRexClient(object):
 
 
     def _show_cpu_util (self, buffer = sys.stdout):
-        self.util_stats.update_sync(self.conn.rpc)
+        self._update_stats(self.util_stats)
 
         table = self.util_stats.to_table('cpu')
         text_tables.print_table_with_header(table, table.title, buffer = buffer)
 
 
     def _show_mbuf_util (self, buffer = sys.stdout):
-        self.util_stats.update_sync(self.conn.rpc)
+        self._update_stats(self.util_stats)
 
         table = self.util_stats.to_table('mbuf')
         text_tables.print_table_with_header(table, table.title, buffer = buffer)

@@ -324,6 +324,7 @@ public:
     void server_update_mac(uint8_t *pkt, CPerProfileCtx * pctx, tvpid_t port_id);
 
     void learn_ipv6_headers_from_network(IPv6Header * net_ipv6);
+    void set_client_ipv6_prefix(const uint8_t *prefix);
 
     void build_template(CPerProfileCtx * pctx,uint16_t  template_idx);
 
@@ -395,6 +396,7 @@ private:
 
     void build_template_ip(CPerProfileCtx * pctx,
                            uint16_t  template_idx);
+    void update_ipv6_checksum(IPv6Header *ipv6);
     void build_template_tcp(CPerProfileCtx * pctx);
     void build_template_udp(CPerProfileCtx * pctx);
 

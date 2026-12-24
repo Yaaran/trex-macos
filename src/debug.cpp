@@ -19,6 +19,7 @@
 #define UINT16_MAX 0xFFFF
 // DPDK c++ issue
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <string.h>
@@ -249,14 +250,14 @@ static void rte_stat_dump_array(const uint64_t *c, const char *name, int size) {
         if (((i % 32) == 0) && (size > 32)) {
             printf ("\n  %4d:", i);
         }
-        printf(" %2ld", c[i]);
+        printf(" %2" PRIu64, c[i]);
     }
     printf("\n");
 }
 
 static void rte_stat_dump_one(uint64_t c, const char *name) {
     if (c != 0)
-        printf("%s:%ld\n", name, c);
+        printf("%s:%" PRIu64 "\n", name, c);
 }
 
 static void rte_stats_dump(const struct rte_eth_stats &stats) {
@@ -268,11 +269,13 @@ static void rte_stats_dump(const struct rte_eth_stats &stats) {
     rte_stat_dump_one(stats.ierrors, "ierrors");
     rte_stat_dump_one(stats.oerrors, "oerrors");
     rte_stat_dump_one(stats.rx_nombuf, "rx_nombuf");
+#ifdef RTE_ETHDEV_QUEUE_STAT_CNTRS
     rte_stat_dump_array(stats.q_ipackets, "queue rx", RTE_ETHDEV_QUEUE_STAT_CNTRS);
     rte_stat_dump_array(stats.q_opackets, "queue tx", RTE_ETHDEV_QUEUE_STAT_CNTRS);
     rte_stat_dump_array(stats.q_ibytes, "queue rx bytes", RTE_ETHDEV_QUEUE_STAT_CNTRS);
     rte_stat_dump_array(stats.q_obytes, "queue tx bytes", RTE_ETHDEV_QUEUE_STAT_CNTRS);
     rte_stat_dump_array(stats.q_errors, "queue dropped", RTE_ETHDEV_QUEUE_STAT_CNTRS);
+#endif
 }
 
 extern const uint32_t FLOW_STAT_PAYLOAD_IP_ID;

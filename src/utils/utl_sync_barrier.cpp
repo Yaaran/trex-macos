@@ -20,18 +20,21 @@ limitations under the License.
 */
 
 #include "utl_sync_barrier.h"
+#ifdef TREX_SIM
+#include <rte_atomic.h>
+#endif
 #include <assert.h>
 
 using namespace std;
 
 CSyncBarrier::CSyncBarrier(uint16_t max_thread_ids, double timeout_sec) {
     m_max_ids = max_thread_ids;
-    m_arr = new uint8_t[m_max_ids];
+    m_arr = new std::atomic<uint8_t>[m_max_ids];
     reset(timeout_sec);
 }
 
 void CSyncBarrier::reset(double timeout_sec) {
-    rte_atomic32_init(&m_atomic);
+    m_atomic.store(0);
     m_timeout_sec = timeout_sec;
 
     for (int i=0; i<m_max_ids; i++) {
@@ -54,9 +57,9 @@ void CSyncBarrier::throw_err(){
 
 int CSyncBarrier::sync_barrier(uint16_t thread_id) {
 
-    assert(m_atomic.cnt!=m_max_ids); // This one is already used
+    assert(m_atomic.load() != m_max_ids); // This one is already used
     m_arr[thread_id]=1;
-    rte_atomic32_inc(&m_atomic);
+    ++m_atomic;
     return listen(false);
 }
 
@@ -64,7 +67,7 @@ int CSyncBarrier::listen(bool throw_error) {
     dsec_t s_time = now_sec();
     int left;
     while (true) {
-        left = m_atomic.cnt - m_max_ids;
+        left = m_atomic.load() - m_max_ids;
         if (left == 0){
             break;
         }

@@ -38,6 +38,8 @@ class MbufRedirectCache;
 class MbufCachePerDp {
 
 public:
+    static const uint16_t MBUF_CACHE_SIZE = 64;
+
     /** Ctor
      * @param mbuf_redirect_cache
      *    Redirect cache object of this core. Holds multiple MbufCachePerDp, per destination DP.
@@ -71,7 +73,6 @@ private:
     MbufRedirectCache*          m_redirect_cache;           // General redirect cache for all DP.
     CMbufRing*                  m_ring_to_dp;               // Ring to DP for which we are caching.
     int                         m_cache_size;               // Cache size at the moment.
-    static const uint16_t       MBUF_CACHE_SIZE = 64;       // Mbuf cache table size per DP.
     rte_mbuf_t*                 m_cache[MBUF_CACHE_SIZE];   // Cache object, an array of mbuf pointers of fixed size.
 };
 

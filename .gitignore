@@ -5,6 +5,8 @@
 *.dll
 *.exe
 *.o
+/.venv/
+/macos/build/
 .lock*
 linux_dpdk/.waf*
 linux_dpdk/build*

@@ -62,12 +62,19 @@ class TopoVIF {
     std::string m_src_ipv4;
     std::string m_src_ipv6;
     uint16_t m_vlan;
+    uint16_t m_outer_vlan;
+    uint16_t m_outer_tpid;
 
 public:
     std::vector<TopoGW> m_gws;
-    TopoVIF(std::string src_mac, uint16_t vlan, std::string src_ipv4, std::string src_ipv6);
+    TopoVIF(std::string src_mac, uint16_t vlan, std::string src_ipv4, std::string src_ipv6,
+            uint16_t outer_vlan = 0, uint16_t outer_tpid = 0x8100);
     void to_json(Json::Value &obj);
     const uint16_t     get_vlan()    const { return m_vlan; }
+    uint16_t get_outer_vlan() const { return m_outer_vlan; }
+    uint16_t get_outer_tpid() const { return m_outer_tpid; }
+    bool ipv6_only() const { return m_src_ipv4.empty() && !m_src_ipv6.empty(); }
+    const std::string& get_src_ipv6() const { return m_src_ipv6; }
     const std::string& get_src_mac() const { return m_src_mac; }
 };
 

@@ -32,6 +32,19 @@ typedef struct rte_mbuf  rte_mbuf_t;
 inline void utl_rte_pktmbuf_check(struct rte_mbuf *m) {}
 typedef struct rte_mempool rte_mempool_t;
 
+#ifdef __APPLE__
+#include <rte_mbuf_dyn.h>
+
+// The external PMDs always use DPDK reference counts. TRex's optional
+// per-core fast path must not change the mbuf layout or free semantics.
+static inline void rte_mbuf_set_as_core_local(rte_mbuf *) {}
+static inline void rte_mbuf_set_as_core_multi(rte_mbuf *) {}
+static inline void rte_mbuf_set_as_core_const(rte_mbuf *) {}
+
+extern int trex_tunnel_offset;
+void trex_register_mbuf_fields();
+#endif
+
 #include "common_mbuf.h"
 
 inline void utl_rte_mempool_delete(rte_mempool_t * & pool){

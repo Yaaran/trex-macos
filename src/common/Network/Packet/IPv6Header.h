@@ -59,14 +59,14 @@ class IPv6Header
  */
 public:
     enum ext_headers_e {
-        IPPROTO_HOPOPTS   = 0,       /* IPv6 hop-by-hop options      */
-        IPPROTO_ROUTING   = 43,      /* IPv6 routing header          */
-        IPPROTO_FRAGMENT  = 44,      /* IPv6 fragmentation header    */
+        EXT_HOPOPTS       = 0,       /* IPv6 hop-by-hop options      */
+        EXT_ROUTING       = 43,      /* IPv6 routing header          */
+        EXT_FRAGMENT      = 44,      /* IPv6 fragmentation header    */
         IPPROTO_ENCAP_SEC = 50,      /* IPv6 encapsulation security paylod header   */
         IPPROTO_AUTH      = 51,      /* IPv6 authentication header   */
-        IPPROTO_ICMPV6    = 58,      /* ICMPv6                       */
-        IPPROTO_NONE      = 59,      /* IPv6 no next header          */
-        IPPROTO_DSTOPTS   = 60,      /* IPv6 destination options     */
+        EXT_ICMPV6        = 58,      /* ICMPv6                       */
+        EXT_NONE          = 59,      /* IPv6 no next header          */
+        EXT_DSTOPTS       = 60,      /* IPv6 destination options     */
         IPPROTO_MH        = 135,     /* IPv6 mobility header         */
 	    IPPROTO_EXT_MOBILE     = 135,
 	    IPPROTO_EXT_HOST       = 139,

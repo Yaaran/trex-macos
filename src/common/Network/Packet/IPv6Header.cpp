@@ -31,12 +31,12 @@ uint8_t IPv6Header::getl4Proto(uint8_t *pkt, uint16_t pkt_len, uint8_t *&p_l4) {
 
     do {
         switch(next_header_type) {
-        case IPPROTO_HOPOPTS:
-        case IPPROTO_ROUTING:
+        case EXT_HOPOPTS:
+        case EXT_ROUTING:
         case IPPROTO_ENCAP_SEC:
         case IPPROTO_AUTH:
-        case IPPROTO_FRAGMENT:
-        case IPPROTO_DSTOPTS:
+        case EXT_FRAGMENT:
+        case EXT_DSTOPTS:
         case IPPROTO_MH:
             next_header_type = next_header[0];
             curr_header_len = (next_header[1] + 1) * 8;

@@ -153,6 +153,10 @@ void operator >> (const YAML::Node& node, CPlatformDualIfYamlInfo & plat_info) {
         uint32_t fi;
         const YAML::Node & node = threads;
         node[i]  >> fi;
+#ifdef __APPLE__
+        if (fi > UINT8_MAX)
+            throw std::invalid_argument("Worker thread ID is out of range");
+#endif
         plat_info.m_threads.push_back(fi);
     }
 }
@@ -414,6 +418,25 @@ void operator >> (const YAML::Node& node, CPlatformMemoryYamlInfo & plat_info) {
 }
 
 void operator >> (const YAML::Node& node, CPlatformYamlInfo & plat_info) {
+#ifdef __APPLE__
+    // A scalar has size zero in this YAML parser. Silently ignoring a
+    // misshapen dpdk_devargs list could discard a request for share_port.
+    for (const char *key : {"interfaces", "dpdk_devargs", "ext_dpdk_opt", "port_info"}) {
+        if (node.FindValue(key) && node[key].Type() != YAML::NodeType::Sequence)
+            throw std::invalid_argument(std::string(key) + " must be a YAML list");
+    }
+    // The bundled YAML parser converts -1 to 65535 for uint16_t fields.
+    for (const char *key : {"rx_desc", "tx_desc", "zmq_rpc_port", "zmq_pub_port", "ezqm_ch_port"}) {
+        if (node.FindValue(key)) {
+            int64_t value;
+            node[key] >> value;
+            if (value < 0 || value > UINT16_MAX)
+                throw std::invalid_argument(std::string(key) + " is out of range");
+        }
+    }
+    if (node.FindValue("interfaces_vdevs"))
+        throw std::invalid_argument("Use interfaces only; macOS maps ports by device name");
+#endif
     if (node.FindValue("interface_mask")) {
         printf("WARNING interface_mask in not used any more !\n");
     }
@@ -494,6 +517,12 @@ void operator >> (const YAML::Node& node, CPlatformYamlInfo & plat_info) {
 
     if ( node.FindValue("limit_memory") ){
         node["limit_memory"] >> plat_info.m_limit_memory;
+#ifdef __APPLE__
+        const auto &mb = plat_info.m_limit_memory;
+        const long amount = strtol(mb.c_str(), nullptr, 10);
+        if (mb.find_first_not_of("0123456789") != std::string::npos || amount < 1 || amount > INT32_MAX)
+            throw std::invalid_argument("limit_memory must be a positive integer in MB");
+#endif
     }
 
     if ( node.FindValue("c") ){
@@ -596,6 +625,10 @@ int CPlatformYamlInfo::load_from_yaml_file(std::string file_name){
        YAML::Node doc;
 
        parser.GetNextDocument(doc);
+#ifdef __APPLE__
+       if (doc.Type() != YAML::NodeType::Sequence || doc.size() != 1)
+           throw std::invalid_argument("Expected one TRex configuration in a YAML list");
+#endif
        for(unsigned i=0;i<doc.size();i++) {
           doc[i] >> *this;
           break;

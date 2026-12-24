@@ -319,7 +319,6 @@ void split_str_by_delimiter(std::string str, char delim, std::vector<std::string
  *                       pages
  */
 void utl_set_coredump_size(long size, bool map_huge_pages) {
-    int mask;
     struct rlimit core_limits;
     
     if (size == -1) {
@@ -330,6 +329,8 @@ void utl_set_coredump_size(long size, bool map_huge_pages) {
 
     setrlimit(RLIMIT_CORE, &core_limits);
 
+#ifdef __linux__
+    int mask;
     /* set core dump mask */
     FILE *fp = fopen("/proc/self/coredump_filter", "wb");
     if (!fp) {
@@ -346,6 +347,7 @@ void utl_set_coredump_size(long size, bool map_huge_pages) {
     
     fprintf(fp, "%08x\n", mask);
     fclose(fp);
+#endif
 }
 
 bool utl_ipv4_to_uint32(const char *ipv4_str, uint32_t &ipv4_num) {

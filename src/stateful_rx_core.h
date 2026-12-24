@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "bp_sim.h"
 #include "utl_ip.h"
+#include <atomic>
 
 #define L_PKT_SUBMODE_NO_REPLY 1
 #define L_PKT_SUBMODE_REPLY 2
@@ -114,6 +115,7 @@ private:
 
 #define LATENCY_MAGIC 0x12345600
 
+#pragma pack(push, 1)
 struct  latency_header {
     uint64_t time_stamp;
     uint32_t magic;
@@ -123,6 +125,8 @@ struct  latency_header {
         return( magic & 0xff);
     }
 };
+#pragma pack(pop)
+static_assert(sizeof(latency_header) == 16, "Unexpected latency header size");
 
 class CLatencyManager ;
 class CRxAstfCore;
@@ -138,7 +142,7 @@ public:
                 CNatRxManager *   nat_manager
                 );
     void Delete();
-    void reset();
+    void reset(bool after_warmup = false);
     void reset_seq();
     void set_epoc(uint8_t epoc){
         m_epoc = epoc;
@@ -251,7 +255,7 @@ private:
      bool              m_nat_can_send;
      uint32_t          m_nat_external_ip;
      uint32_t          m_nat_external_dest_ip;
-     bool     m_dummy_port_in_pair; /* one of ports on this core is dummy */
+     bool     m_dummy_port_in_pair = false; /* one of ports on this core is dummy */
      uint32_t m_tx_seq;
      uint32_t m_rx_seq;
      uint8_t  m_pad;
@@ -407,6 +411,10 @@ public:
 
     void  stop();
     bool  is_active();
+#ifdef __APPLE__
+    void discard_queued_packets();
+    void run_probes(double seconds, bool (*cancelled)());
+#endif
 
     
     void set_ip(uint32_t client_ip,
@@ -487,7 +495,7 @@ private:
 
  private:
      pqueue_t                m_p_queue; /* priorty queue */
-     volatile bool           m_is_active;
+     std::atomic<bool>       m_is_active{false};
      CLatencyPktInfo         m_pkt_gen;
      CLatencyManagerPerPort  m_ports[TREX_MAX_PORTS];
      double                  m_cps;
@@ -502,7 +510,7 @@ private:
      CCpuUtlCp               m_cpu_cp_u;
      TrexMonitor             m_monitor;
      CManyIPInfo             m_arp_info; // for grat ARP
-     volatile bool           m_do_stop; 
+     std::atomic<bool>       m_do_stop{false};
      char                    m_false_sharing[128];
 };
 

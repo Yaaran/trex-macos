@@ -35,6 +35,10 @@ public:
     TrexDpCoreAstfBatch(uint32_t thread_id, CFlowGenListPerThread *core);
     ~TrexDpCoreAstfBatch(void);
 
+    MbufRedirectCache *get_mbuf_redirect_cache() override {
+        return m_redirect;
+    }
+
     /* stateful always on */
     virtual bool are_all_ports_idle() override {
         return false;
@@ -46,7 +50,8 @@ public:
     }
     
 protected:
-    
+    MbufRedirectCache *m_redirect = nullptr;
+
     void start_astf();
     
     virtual void start_scheduler() override {

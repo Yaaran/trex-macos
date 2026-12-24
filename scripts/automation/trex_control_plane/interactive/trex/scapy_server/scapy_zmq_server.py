@@ -26,9 +26,9 @@ class Scapy_wrapper:
         self.scapy_master = Scapy_service()
 
     def parse_req_msg(self,JSON_req):
+        req_id = 'null'
         try:
             req = json.loads(JSON_req)
-            req_id='null'
             if (type(req)!= type({})):
                 raise ParseException(req_id)
             json_rpc_keys = ['jsonrpc','id','method']
@@ -39,12 +39,13 @@ class Scapy_wrapper:
             req_id = req['id']
             if (req['method']=='shut_down'):
                 return 'shut_down',[],req_id
-            if not (self.scapy_master.supported_methods(req['method'])):
+            if self.scapy_master.supported_methods(req['method']) is not True:
                 raise MethodNotFound(req_id)
-            scapy_method = eval("self.scapy_master."+req['method'])
-            arg_num_for_method = len(inspect.getargspec(scapy_method)[0])
+            scapy_method = getattr(self.scapy_master, req['method'])
+            getargs = inspect.getfullargspec if is_python(3) else inspect.getargspec
+            arg_num_for_method = len(getargs(scapy_method).args)
             if (arg_num_for_method>1) :
-                if 'params' not in req.keys():
+                if not isinstance(req.get('params'), list):
                     raise InvalidRequest(req_id)
                 params_len = len(req['params'])+1 # +1 because "self" is considered parameter in args for method
                 if not (params_len==arg_num_for_method):
@@ -66,11 +67,7 @@ class Scapy_wrapper:
 
 
     def execute(self,method,params):
-        if len(params)>0:
-            result = eval('self.scapy_master.'+method+'(*'+str(params)+')')
-        else:
-            result = eval('self.scapy_master.'+method+'()')
-        return result
+        return getattr(self.scapy_master, method)(*params)
 
 
     def error_handler(self,e,req_id):
@@ -103,7 +100,8 @@ class Scapy_server():
         self.port = port
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
-        self.socket.bind("tcp://*:"+str(port))
+        host = '127.0.0.1' if sys.platform == 'darwin' else '*'
+        self.socket.bind("tcp://" + host + ":" + str(port))
         try:
             self.IP_address = socket.gethostbyname(socket.gethostname())
         except:
@@ -133,8 +131,6 @@ class Scapy_server():
             while True:
                 try:
                     message = self.socket.recv()
-                    message = message.decode()
-
                     self.logger.info('Received Message: %s' % message)
                 except zmq.ZMQError as e:
                     if e.errno != errno.EINTR:
@@ -145,7 +141,7 @@ class Scapy_server():
                     params = []
                     method=''
                     req_id = 'null'
-                    method,params,req_id = self.scapy_wrapper.parse_req_msg(message)
+                    method,params,req_id = self.scapy_wrapper.parse_req_msg(message.decode())
                     if (method == 'shut_down'):
                         self.logger.info('Shut down by remote user')
                         result = 'Server shut down command received - server had shut down'

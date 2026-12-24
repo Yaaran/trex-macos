@@ -142,15 +142,15 @@ CFlowStatParser_err_t CFlowStatParser::_parse(uint8_t * p, uint16_t len) {
             nh = m_ipv6->getNextHdr();
             while (doloop) {
                 switch (nh) {
-                case IPv6Header::IPPROTO_HOPOPTS:
-                case IPv6Header::IPPROTO_DSTOPTS:
-                case IPv6Header::IPPROTO_ROUTING:
+                case IPv6Header::EXT_HOPOPTS:
+                case IPv6Header::EXT_DSTOPTS:
+                case IPv6Header::EXT_ROUTING:
                 case IPv6Header::IPPROTO_AUTH:
                 case IPv6Header::IPPROTO_ENCAP_SEC:
                 case IPv6Header::IPPROTO_EXT_MOBILE:
                 case IPv6Header::IPPROTO_EXT_HOST:
                 case IPv6Header::IPPROTO_EXT_SHIM:
-                case IPv6Header::IPPROTO_FRAGMENT:
+                case IPv6Header::EXT_FRAGMENT:
                 case IPv6Header::IPPROTO_EXT_JUMBO:
                     if (l4len < 8) {
                         return FSTAT_PARSER_E_SHORT_IP_HDR;
@@ -166,7 +166,7 @@ CFlowStatParser_err_t CFlowStatParser::_parse(uint8_t * p, uint16_t len) {
                     osize += hl;
                     l4 += hl;
                     break;
-                case IPv6Header::IPPROTO_NONE:
+                case IPv6Header::EXT_NONE:
                     doloop = false;
                     break;
                 default:
@@ -628,6 +628,8 @@ CFlowStatParser_err_t CPassAllParser::parse(uint8_t *pkt, uint16_t len) {
 bool CSimplePacketParser::Parse(){
 
     rte_mbuf_t * m=m_m;
+    if (m->data_len < ETH_HDR_LEN)
+        return false;
     uint8_t *p=rte_pktmbuf_mtod(m, uint8_t*);
     EthernetHeader *m_ether = (EthernetHeader *)p;
     IPHeader * ipv4=0;
@@ -644,44 +646,49 @@ bool CSimplePacketParser::Parse(){
        switch( ether_nxt_protocol ) {
         case EthernetHeader::Protocol::IP :
             // IPv4 packet
+            if (l3_offset + IPHeader::DefaultSize > m->data_len)
+                return false;
             ipv4=(IPHeader *)(p+l3_offset);
+            if (ipv4->getVersion() != 4 || ipv4->getHeaderLength() < IPHeader::DefaultSize ||
+                l3_offset + ipv4->getHeaderLength() > m->data_len)
+                return false;
             m_l4 = (uint8_t *)ipv4 + ipv4->getHeaderLength();
             protocol = ipv4->getProtocol();
             ether_nxt_protocol = 0;
             break;
         case EthernetHeader::Protocol::IPv6 :
             // IPv6 packet
+            if (l3_offset + IPv6Header::DefaultSize > m->data_len)
+                return false;
             ipv6=(IPv6Header *)(p+l3_offset);
+            if (ipv6->getVersion() != 6)
+                return false;
             m_l4 = (uint8_t *)ipv6 + ipv6->getHeaderLength();
             protocol = ipv6->getNextHdr();
             ether_nxt_protocol = 0;
             break;
         case EthernetHeader::Protocol::MPLS_Unicast: {
+            if (l3_offset + 4 >= m->data_len)
+                return false;
             m_mpls_offset += 4;
             l3_offset += 4;
             uint8_t next_four_bits = *(p + l3_offset) >> 4;
             switch (next_four_bits)
             {
             case 4:
-                // IPV4 packet
-                ipv4 = (IPHeader *)(p + l3_offset);
-                m_l4 = (uint8_t *)ipv4 + ipv4->getHeaderLength();
-                protocol = ipv4->getProtocol();
-                ether_nxt_protocol = 0;
+                ether_nxt_protocol = EthernetHeader::Protocol::IP;
                 break;
 
             case 6:
-                // IPv6 Packet
-                ipv6 = (IPv6Header *)(p + l3_offset);
-                m_l4 = (uint8_t *)ipv6 + ipv6->getHeaderLength();
-                protocol = ipv6->getNextHdr();
-                ether_nxt_protocol = 0;
+                ether_nxt_protocol = EthernetHeader::Protocol::IPv6;
                 break;
 
             default:
                 // Ethernet Packet
                 // The packet is an EoMPLS Packet
-                m_ether = (EthernetHeader *)(p + ETH_HDR_LEN + m_mpls_offset);
+                if (l3_offset + ETH_HDR_LEN > m->data_len)
+                    return false;
+                m_ether = (EthernetHeader *)(p + l3_offset);
                 ether_nxt_protocol = m_ether->getNextProtocol();
                 l3_offset += ETH_HDR_LEN;
                 m_mpls_offset += ETH_HDR_LEN;
@@ -689,39 +696,24 @@ bool CSimplePacketParser::Parse(){
             }
             break;
         }
+        case EthernetHeader::Protocol::QINQ :
         case EthernetHeader::Protocol::VLAN :
-        m_vlan_offset += 4;
-        l3_offset += 4;
-        switch ( m_ether->getVlanProtocol() ){
-        case EthernetHeader::Protocol::IP:
-            // IPv4 packet
-            ipv4=(IPHeader *)(p+l3_offset);
-            m_l4 = (uint8_t *)ipv4 + ipv4->getHeaderLength();
-            protocol = ipv4->getProtocol();
-            ether_nxt_protocol = 0;
-            break;
-        case EthernetHeader::Protocol::IPv6 :
-            // IPv6 packet
-            ipv6=(IPv6Header *)(p+l3_offset);
-            m_l4 = (uint8_t *)ipv6 + ipv6->getHeaderLength();
-            protocol = ipv6->getNextHdr();
-            ether_nxt_protocol = 0;
+            // Templates can echo two tags, with an 802.1Q inner tag.
+            if (l3_offset + 4 > m->data_len || m_vlan_offset >= 8 ||
+                (m_vlan_offset && ether_nxt_protocol != EthernetHeader::Protocol::VLAN))
+                return false;
+            m_vlan_offset += 4;
+            l3_offset += 4;
+            m_ether = (EthernetHeader *)(p + l3_offset - ETH_HDR_LEN);
+            ether_nxt_protocol = m_ether->getNextProtocol();
             break;
         default:
-        ether_nxt_protocol = 0;
-        break;
-        }
-        default:
-        ether_nxt_protocol = 0;
-        break;
+            return false;
         }
     }
     m_protocol =protocol;
     m_ipv4=ipv4;
     m_ipv6=ipv6;
 
-    if ( protocol == 0 ){
-        return (false);
-    }
-    return (true);
+    return protocol != 0;
 }

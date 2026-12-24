@@ -534,7 +534,7 @@ bool CTupleGenPoolYaml::is_valid(uint32_t num_threads,bool is_plugins){
 
 #define UTL_YAML_READ(type, field, target) if (node.FindValue(#field)) { \
     utl_yaml_read_ ## type (node, #field , target); \
-    } else { printf("generator definition mising " #field "\n"); } 
+    } else { throw std::runtime_error("Generator definition missing " #field); }
 
 #define UTL_YAML_READ_NO_MSG(type, field, target) if (node.FindValue(#field)) { \
     utl_yaml_read_ ## type (node, #field , target); \
@@ -570,8 +570,7 @@ void operator >> (const YAML::Node& node, CTupleGenPoolYaml & fi) {
     if (node.FindValue("name")) {
         node["name"] >> fi.m_name;
     } else {
-        printf("error in generator definition, name missing\n");
-        assert(0);
+        throw std::runtime_error("Generator pool name missing");
     }
     if (node.FindValue("distribution")) {
         fi.m_dist = convert_distribution(node); 

@@ -116,6 +116,10 @@ RXCapturePort::to_json() const {
     output["bpf_filter"] = m_bpf_filter ? m_bpf_filter->get_filter() : "";
     output["endpoint"] = m_endpoint;
     output["socket_open"] = m_zeromq_socket != nullptr;
+    output["to_endpoint_packets"] = Json::UInt64(m_to_endpoint_packets);
+    output["to_endpoint_drops"] = Json::UInt64(m_to_endpoint_drops);
+    output["from_endpoint_packets"] = Json::UInt64(m_from_endpoint_packets);
+    output["from_endpoint_drops"] = Json::UInt64(m_from_endpoint_drops);
     return output;
 }
 
@@ -128,9 +132,21 @@ RXCapturePort::handle_pkt(const rte_mbuf_t *m) {
         }
     }
 
-    uint8_t* ptr = rte_pktmbuf_mtod(m, uint8_t *);
-    uint32_t len = rte_pktmbuf_pkt_len(m);
-    zmq_send(m_zeromq_socket, ptr, len, ZMQ_DONTWAIT);
+    const uint8_t *ptr = rte_pktmbuf_mtod(m, const uint8_t *);
+    const uint32_t len = rte_pktmbuf_pkt_len(m);
+    if (len > rte_pktmbuf_data_len(m)) {
+        // A capture-port message contains the entire packet, including any
+        // separate payload segments. Only the RX core uses this scratch area.
+        if (len > sizeof(m_buffer_zmq) || mbuf_to_buffer(m_buffer_zmq, m, len) != len) {
+            ++m_to_endpoint_drops;
+            return;
+        }
+        ptr = m_buffer_zmq;
+    }
+    if (zmq_send(m_zeromq_socket, ptr, len, ZMQ_DONTWAIT) == int(len))
+        ++m_to_endpoint_packets;
+    else
+        ++m_to_endpoint_drops;
 }
 
 void
@@ -167,6 +183,8 @@ bool RXCapturePort::start(std::string &err) {
         err = "Could not connect to ZMQ socket";
         return false;
     }
+    m_to_endpoint_packets = m_to_endpoint_drops = 0;
+    m_from_endpoint_packets = m_from_endpoint_drops = 0;
     return true;
 }
 
@@ -185,19 +203,32 @@ uint32_t
 RXCapturePort::do_tx() {
     uint32_t cnt = 0;
     uint8_t port_id = m_api->get_port_id();
-    int len = 0;
-    while(cnt < 32 && (len = zmq_recv(m_zeromq_socket, m_buffer_zmq,
-                               sizeof(m_buffer_zmq), ZMQ_NOBLOCK)) > 0) {
-        /* Allocate a mbuf */
-        rte_mbuf_t *m = CGlobalInfo::pktmbuf_alloc(CGlobalInfo::m_socket.port_to_socket(port_id), len);
-        assert(m);
-
-        /* allocate */
+    while (cnt < 32) {
+        int len = zmq_recv(m_zeromq_socket, m_buffer_zmq, sizeof(m_buffer_zmq), ZMQ_NOBLOCK);
+        if (len < 0)
+            break;
+        // zmq_recv reports the original size even when the message was
+        // truncated. Never forward a partial frame or allocate for that size.
+        if (len == 0 || size_t(len) > sizeof(m_buffer_zmq)) {
+            ++m_from_endpoint_drops;
+            break;
+        }
+        rte_mbuf_t *m = CGlobalInfo::pktmbuf_alloc_no_assert(
+            CGlobalInfo::m_socket.port_to_socket(port_id), len);
+        if (!m) {
+            ++m_from_endpoint_drops;
+            break;
+        }
         uint8_t *p = (uint8_t *)rte_pktmbuf_append(m, len);
-        assert(p);
+        if (!p) {
+            ++m_from_endpoint_drops;
+            rte_pktmbuf_free(m);
+            break;
+        }
 
         memcpy(p, m_buffer_zmq, len);
         if (!m_api->tx_pkt(m)) {
+            ++m_from_endpoint_drops;
             rte_pktmbuf_free(m);
             break;
         }
@@ -205,6 +236,7 @@ RXCapturePort::do_tx() {
         cnt++;
     }
 
+    m_from_endpoint_packets += cnt;
     return cnt;
 }
 
@@ -227,7 +259,8 @@ RXCapturePort::~RXCapturePort() {
 
 void RXCapwapProxy::create(RXFeatureAPI *api) {
     m_api = api;
-    m_wired_bpf_filter = bpfjit_compile("ip and udp src port 5247 and udp[48:2] == 2048");
+    m_wired_bpf_filter.set_filter("ip and udp src port 5247 and udp[48:2] == 2048");
+    m_wired_bpf_filter.compile();
 }
 
 
@@ -341,8 +374,7 @@ RXCapwapProxy::handle_wired(rte_mbuf_t *m) {
     }
     m_pkt_data_ptr = rte_pktmbuf_mtod(m, char *);
 
-    rc = bpfjit_run(m_wired_bpf_filter, m_pkt_data_ptr, rx_pkt_size);
-    if ( unlikely(!rc) ) {
+    if ( unlikely(!m_wired_bpf_filter.match(m)) ) {
         m_bpf_rejected += 1;
         return RX_PKT_FREE;
     }

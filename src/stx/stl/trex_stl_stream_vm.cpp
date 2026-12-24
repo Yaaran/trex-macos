@@ -181,8 +181,8 @@ void StreamVmInstructionFlowMan::sanity_check(uint32_t ins_id,StreamVm *lp){
 
 void StreamVmInstructionFlowRandLimit::Dump(FILE *fd){
     fprintf(fd," flow_var_rand_limit  , %s ,%lu,   ",m_var_name.c_str(),(ulong)m_size_bytes);
-    fprintf(fd," (%lu:%lu:%lu) (min:%lu,max:%lu), is_split_needed:%d, has_previous %d ",m_limit,(ulong)m_size_bytes,(ulong)m_seed, 
-                                    m_min_value,m_max_value, m_is_split_needed, m_has_previous);
+    fprintf(fd," (%" PRIu64 ":%lu:%lu) (min:%" PRIu64 ",max:%" PRIu64 "), is_split_needed:%d, has_previous %d ",
+            m_limit, (ulong)m_size_bytes, (ulong)m_seed, m_min_value, m_max_value, m_is_split_needed, m_has_previous);
     fprintf(fd, "next_var: %s\n", m_next_var_name.c_str());
 }
 
@@ -295,7 +295,8 @@ void StreamVmInstructionFlowMan::Dump(FILE *fd){
         break;
     };
 
-    fprintf(fd," (%lu:%lu:%lu:%lu:), is_split_needed:%d, has_previous:%d ",m_init_value,m_min_value,m_max_value,m_step,m_is_split_needed, m_has_previous);
+    fprintf(fd," (%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":), is_split_needed:%d, has_previous:%d ",
+            m_init_value, m_min_value, m_max_value, m_step, m_is_split_needed, m_has_previous);
     fprintf(fd, "next_var: %s\n", m_next_var_name.c_str());
 }
 
@@ -1818,7 +1819,8 @@ void StreamDPOpFlowRandLimit32::dump(FILE *fd,std::string opt){
 }
 
 void StreamDPOpFlowRandLimit64::dump(FILE *fd,std::string opt){
-    fprintf(fd," %10s, flow_offset: %lu  limit :%lu seed:%x (%lu-%lu) \n",  opt.c_str(),(ulong)m_flow_offset,(ulong)m_limit,m_seed,m_min_val,m_max_val);
+    fprintf(fd," %10s, flow_offset: %lu  limit :%lu seed:%x (%" PRIu64 "-%" PRIu64 ") \n",
+            opt.c_str(), (ulong)m_flow_offset, (ulong)m_limit, m_seed, m_min_val, m_max_val);
 }
 
 

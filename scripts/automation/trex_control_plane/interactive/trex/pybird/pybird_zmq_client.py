@@ -5,6 +5,7 @@ from trex.common.trex_req_resp_client import JsonRpcClient
 from trex.utils.common import get_current_user
 import time
 import hashlib
+import math
 from argparse import *
 from trex.pybird.bird_cfg_creator import *
 
@@ -39,8 +40,8 @@ class PyBirdClient():
     def __del__(self):
         try:
             self._close_conn()
-        except Exception as e:
-            print(e.message)
+        except Exception:
+            pass
 
     def _close_conn(self):
         self.rpc.disconnect()
@@ -75,7 +76,7 @@ class PyBirdClient():
                 + :exc:`ConnectionException` in case of error
 
         '''
-        if self.rpc.is_connected() or force:
+        if self.rpc.is_connected():
             result = self._call_method('acquire', [force])
             self.handler = result
         else:
@@ -94,6 +95,14 @@ class PyBirdClient():
         if not self.rpc.is_connected():
             raise ConnectionException("Cannot get protocols information when client is not connected!")
         return self._call_method('get_protocols_info', [])
+
+    def get_status(self):
+        """Return the running BIRD version, router ID and timestamps."""
+        return self._call_method('get_status', [])
+
+    def get_routes_info(self):
+        """Return BIRD's route tables as text."""
+        return self._call_method('get_routes_info', [])
 
     def check_protocols_up(self, protocols_list, timeout = 60, poll_rate = 1, verbose = False):
         '''
@@ -121,25 +130,24 @@ class PyBirdClient():
             :raises:
                 + :exc:`Exception` in case of any error
         '''
-        protocols_list = [p.lower() for p in protocols_list]
-        for _ in range(int(timeout / poll_rate)):
-            down_protocols = []
-            info = self.get_protocols_info()
-            info = [str(l.lower().strip()) for l in info.splitlines()]
-            for line in info:
-                split_line = line.split()
-                for protocol in protocols_list:
-                    if protocol in split_line[0] and 'up' not in split_line[3]:
-                        down_protocols.append(protocol)
+        if not math.isfinite(poll_rate) or not math.isfinite(timeout) or poll_rate <= 0 or timeout < 0:
+            raise ValueError('Expected positive poll_rate and nonnegative timeout')
+        protocols_list = list(protocols_list)
+        deadline = time.monotonic() + timeout
+        while True:
+            rows = (line.split() for line in self.get_protocols_info().splitlines())
+            up = {row[0] for row in rows if len(row) >= 4 and row[3].lower() == 'up'}
+            down_protocols = [name for name in protocols_list if name not in up]
             if not down_protocols:
                 if verbose:
                     print('bird is connected to dut on protocols: "%s"' % protocols_list)
                 return True
-            else:
-                if verbose:
-                    print('bird is not connected to dut, waiting for protocols: "%s"' % down_protocols)
-                time.sleep(poll_rate)
-        raise Exception('timeout passed, protocols "%s" still down in bird' % down_protocols)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('BIRD protocols missing or down: %s' % down_protocols)
+            if verbose:
+                print('Waiting for BIRD protocols: %s' % down_protocols)
+            time.sleep(min(remaining, poll_rate))
 
     def set_empty_config(self):
         '''

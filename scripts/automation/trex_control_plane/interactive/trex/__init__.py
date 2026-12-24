@@ -38,6 +38,10 @@ def __load ():
                  {'name': 'repoze',       'dir': 'repoze'},
                ]
 
+    if sys.platform == 'darwin':
+        # The bundled ctypes binding loads a Linux libzmq.so. Use the
+        # native wheel, and keep TRex's patched Scapy for profile offsets.
+        ext_libs = [lib for lib in ext_libs if lib['name'] not in ('zmq', 'yaml')]
     __import_ext_libs(ext_libs, ext_libs_path)
 
 

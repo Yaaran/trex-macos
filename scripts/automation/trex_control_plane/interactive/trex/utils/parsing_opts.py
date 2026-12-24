@@ -2350,8 +2350,10 @@ class CCmdArgParser(argparse.ArgumentParser):
         except ValueError as e:
             raise TRexConsoleError(str(e))
 
-        except SystemExit:
-            # recover from system exit scenarios, such as "help", or bad arguments.
+        except SystemExit as e:
+            # A normal argparse exit (help) is successful in batch mode.
+            if e.code:
+                raise TRexConsoleError(str(e))
             raise TRexConsoleNoAction()
 
 

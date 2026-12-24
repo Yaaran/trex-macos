@@ -990,27 +990,27 @@ public:
 
 private:
     /* log support */
-#ifdef _DEBUG
+#if defined(_DEBUG) || (defined(__APPLE__) && defined(RTE_DPDK))
 #define EMUL_LOG(cmd, fmt, args...) \
-	    if (is_log_enable()) { emul_log(cmd,"EMUL_LOG: " fmt "", ## args); }
-#else
-#define EMUL_LOG(cmd,fmt, args...) do { } while(0)
-#endif
+	    do { if (is_log_enable()) { emul_log(cmd,"EMUL_LOG: " fmt "", ## args); } } while (0)
 
-#ifdef _DEBUG
     int emul_log(CEmulAppCmd * cmd,const char *format, ...){
         va_list ap;
         int ret;
 
         va_start(ap, format);
+        flockfile(stdout);
         ret = vfprintf(stdout, format, ap);
         if (cmd) {
             cmd->Dump(stdout);
         }
         fflush(stdout);
+        funlockfile(stdout);
         va_end(ap);
         return ret;
     }
+#else
+#define EMUL_LOG(cmd,fmt, args...) do { } while(0)
 #endif
 
 

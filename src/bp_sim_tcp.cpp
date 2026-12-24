@@ -258,6 +258,12 @@ bool CFlowGenListPerThread::handle_astf_software_rss(pkt_dir_t dir,
         // Need to handle like all the packets.
         return false;
     }
+#ifdef __APPLE__
+    // With the client key installed, try the local flow table first.
+    // Its miss path still redirects replies that the NIC hashed elsewhere.
+    if (CGlobalInfo::m_options.m_astf_hw_reta_mask[port_id])
+        return false;
+#endif
 
     CFlowKeyTuple tuple;
     CFlowKeyFullTuple ftuple;
@@ -279,7 +285,10 @@ bool CFlowGenListPerThread::handle_astf_software_rss(pkt_dir_t dir,
         return false;
     }
 
-    uint16_t src_port = (uint16_t)tuple.get_sport();
+    return redirect_astf_client(mbuf, tuple.get_sport(), port_id);
+}
+
+bool CFlowGenListPerThread::redirect_astf_client(rte_mbuf_t *mbuf, uint16_t src_port, tvpid_t port_id) {
     /* The source port is aligned to the core id upon creation, and the dedicated core can be found using
     the destination port. The parser automatically understands source/destination per dir. */
 
@@ -289,7 +298,7 @@ bool CFlowGenListPerThread::handle_astf_software_rss(pkt_dir_t dir,
        However the rss_thread_id are 0, 1, 2, ... num_cores_per_dual_port for each dual port.
        The following code calculates the correct thread id from the source port.
     */
-    uint8_t reta_mask = CGlobalInfo::m_options.m_reta_mask;
+    uint8_t reta_mask = CGlobalInfo::m_options.astf_reta_mask(port_id);
     uint8_t num_cores_per_dual_port = CGlobalInfo::m_options.preview.getCores();
     uint8_t rss_thread_id = rss_get_thread_id_aligned(true, src_port, num_cores_per_dual_port, reta_mask);
     uint8_t num_dual_ports = uint8_t(CGlobalInfo::m_options.get_expected_dual_ports());
@@ -457,6 +466,8 @@ void CFlowGenListPerThread::generate_flow(CPerProfileCtx * pctx, uint16_t _tg_id
     if (lpc) {
         if (lpc->m_initiator.has_vlan()){
             tunnel_data.m_vlan = lpc->m_initiator.get_vlan();
+            tunnel_data.m_outer_vlan = lpc->m_topo.outer_vlan;
+            tunnel_data.m_outer_tpid = lpc->m_topo.outer_tpid;
         }
     }else{
         if ( unlikely(CGlobalInfo::m_options.preview.get_vlan_mode() != CPreviewMode::VLAN_MODE_NONE) ) {
@@ -467,7 +478,7 @@ void CFlowGenListPerThread::generate_flow(CPerProfileCtx * pctx, uint16_t _tg_id
     }
 
     /* priorty to global */
-    bool is_ipv6 = CGlobalInfo::is_ipv6_enable() || 
+    bool is_ipv6 = (lpc && lpc->m_topo.ipv6_only) || CGlobalInfo::is_ipv6_enable() ||
                    c_rw->get_c_tuneables()->is_valid_field(CTcpTuneables::ipv6_enable) ||
                    cur->get_c_tune()->is_valid_field(CTcpTuneables::ipv6_enable);
 
@@ -533,6 +544,8 @@ void CFlowGenListPerThread::generate_flow(CPerProfileCtx * pctx, uint16_t _tg_id
         if (b->has_dst_mac_addr()){
             memcpy(p,b->get_dst_mac_addr(),6);
         }
+        if (lpc->m_topo.ipv6_only)
+            c_flow->m_template.set_client_ipv6_prefix(lpc->m_topo.prefix);
     }
 
     CFlowKeyTuple   c_tuple;
@@ -774,12 +787,13 @@ void CFlowGenListPerThread::Create_tcp_ctx(void) {
     /* set dev flags */
     CPreviewMode * lp = &CGlobalInfo::m_options.preview;
 
-    uint8_t dev_offload_flags=0;
-    if (lp->getChecksumOffloadEnable()) {
-        dev_offload_flags |= (OFFLOAD_RX_CHKSUM | OFFLOAD_TX_CHKSUM);
-    }else{
-        dev_offload_flags |= (OFFLOAD_TX_CHKSUM);
-    }
+    uint8_t dev_offload_flags = OFFLOAD_TX_CHKSUM;
+#ifndef __APPLE__
+    // Darwin's --checksum-offload enables TX only. RX checksum status
+    // cannot be inferred from a port's transmit capabilities.
+    if (lp->getChecksumOffloadEnable())
+        dev_offload_flags |= OFFLOAD_RX_CHKSUM;
+#endif
     if (lp->get_dev_tso_support()) {
         dev_offload_flags |= TCP_OFFLOAD_TSO;
     }

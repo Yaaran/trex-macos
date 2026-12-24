@@ -111,10 +111,12 @@ TrexStateful::shutdown(bool post_shutdown) {
     if ( !post_shutdown ) {
         /* shutdown all DP cores */
         send_msg_to_all_dp(new TrexDpQuit());
-            
+
+#ifndef __APPLE__
         /* stop the latency core */
         get_mg()->stop();
         delay(1000);
+#endif
     }
 }
 

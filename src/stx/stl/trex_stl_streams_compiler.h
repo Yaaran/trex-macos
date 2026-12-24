@@ -67,7 +67,7 @@ public:
 
     bool is_core_active(uint8_t core_id) const {
         assert(core_id < m_dp_core_count);
-        return ( (1 << core_id) & m_dp_core_mask );
+        return ( (UINT64_C(1) << core_id) & m_dp_core_mask );
     }
 
     bool is_core_disabled(uint8_t core_id) const {
@@ -82,8 +82,8 @@ public:
         if ( (dp_core_count < 1) || (dp_core_count > 64) ) {
             return false;
         }
-        /* highest bit pushed to left and then -1 will give all the other bits on */
-        return ( (dp_core_mask & ( (1 << dp_core_count) - 1 ) ) != 0);
+        /* Use the low dp_core_count bits, including the full 64-core case. */
+        return (dp_core_mask & (UINT64_MAX >> (64 - dp_core_count))) != 0;
     }
 
 private:

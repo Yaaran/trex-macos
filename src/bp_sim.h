@@ -24,9 +24,11 @@ limitations under the License.
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <vector>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -166,6 +168,7 @@ class CMiniVMDHCPPayload : public CMiniVMCmdBase {
 public:
     CMiniVMDHCPPayload() {
         m_flags   = 0;
+        m_add_pkt_len = 0;
         m_client_ip.v4 = 0;
     }
     inline const uint16_t get_dhcp_client_port() {
@@ -347,7 +350,7 @@ public:
 
 void CVirtualIFPerSideStats::Dump(FILE *fd){
 
-    #define DP_B(f) if (f) printf(" %-40s : %lu \n",#f,f)
+    #define DP_B(f) if (f) fprintf(fd, " %-40s : %" PRIu64 " \n", #f, f)
     DP_B(m_tx_pkt);
     DP_B(m_tx_rx_check_pkt);
     DP_B(m_tx_bytes);
@@ -355,6 +358,7 @@ void CVirtualIFPerSideStats::Dump(FILE *fd){
     DP_B(m_tx_alloc_error);
     DP_B(m_tx_queue_full);
     DP_B(m_tx_redirect_error);
+    #undef DP_B
     m_template.Dump(fd);
 }
 
@@ -519,7 +523,8 @@ struct CFlowYamlInfo {
     bool            m_multi_flow_was_set;
     bool            m_keep_src_port;
     std::vector<pkt_dir_t>  m_flows_dirs;
-    CFlowYamlDynamicPyloadPlugin * m_dpPkt; /* plugin */
+    // The profile and all worker copies refer to the same payload program.
+    std::shared_ptr<CFlowYamlDynamicPyloadPlugin> m_dpPkt;
 
 public:
     void Dump(FILE *fd);
@@ -2018,12 +2023,22 @@ public:
 
     /* zero mean there is no mbuf */
     uint16_t get_cons_mbuf_size(){
+#ifdef __APPLE__
+        // Load captures before EAL. Each transmission gets a private copy,
+        // so workers never concurrently attach the same template payload.
+        return 0;
+#else
         return (m_ro_mbuf_size);
+#endif
     }
 
     /* this is the size of the packet to append, could be smaller than rw_mbuf */
-    uint8_t get_rw_pkt_size(){
+    uint16_t get_rw_pkt_size(){
+#ifdef __APPLE__
+        return m_packet->pkt_len;
+#else
         return (m_packet->pkt_len > m_rw_mbuf_size) ? m_rw_mbuf_size : m_packet->pkt_len;
+#endif
     }
 
 private:
@@ -2178,7 +2193,7 @@ public:
     inline rte_mbuf_t * do_generate_new_mbuf_big(CGenNode * node);
 
     /* new packet with rx check info in IP option */
-    void do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
+    bool do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
                                  CGenNode * node,
                                  bool single_port);
 
@@ -3361,6 +3376,7 @@ public:
     uint16_t rx_burst_astf_software_rss_ring(pkt_dir_t dir, rte_mbuf_t** rx_pkts, uint16_t nb_pkts, bool redirect_ring);
     uint16_t rx_burst_astf_software_rss(pkt_dir_t dir, rte_mbuf_t** rx_pkts, uint16_t nb_pkts);
     bool handle_astf_software_rss(pkt_dir_t dir, rte_mbuf_t* mbuf, CTcpPerThreadCtx* ctx, tvpid_t port_id);
+    bool redirect_astf_client(rte_mbuf_t *mbuf, uint16_t src_port, tvpid_t port_id);
     template<bool ASTF_SOFTWARE_RX> uint16_t handle_rx_pkts(bool is_idle);
     uint16_t handle_rx_pkts(bool is_idle);
 

@@ -26,7 +26,8 @@ limitations under the License.
  * This function will insert an IP option header containing metadata for the
  * rx-check feature.
  *
- * An mbuf is created to hold the new option header plus the portion of the
+ * Darwin uses the headroom of the private packet. On other platforms,
+ * an mbuf is created to hold the new option header plus the portion of the
  * packet after the base IP header (includes any IP options header that might
  * exist).  This mbuf is then linked into the existing mbufs (becoming the
  * second mbuf).
@@ -35,7 +36,7 @@ limitations under the License.
  * and any existing IP option headers are placed after it.
  */
 
-void CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
+bool CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
                                  CGenNode * node,
                                  bool single_port){
 
@@ -56,6 +57,17 @@ void CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
     }
     char *move_from = mp1 + mp1_offset;
 
+#ifdef __APPLE__
+    // Move only L2 and the base IP header. This keeps TX contiguous even
+    // on devices without scatter/gather and leaves the payload in place.
+    char *start = rte_pktmbuf_prepend(m, opt_len);
+    if (unlikely(!start))
+        return false;
+    memmove(start, mp1, mp1_offset);
+    mp1 = start;
+    auto *rxhdr = reinterpret_cast<CRx_check_header *>(start + mp1_offset);
+    char *move_to = move_from;
+#else
     /* determine size of new mbuf required */
     uint16_t move_len = m->data_len - mp1_offset;
     uint16_t new_mbuf_size = move_len + opt_len;
@@ -75,15 +87,16 @@ void CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
     uint16_t buf_adjust = move_len;
     rxhdr = (CRx_check_header *)mp2;
     m->data_len -= buf_adjust;
+#endif
 
     /* insert rx-check data as an IPv4 option header or IPv6 extension header*/
     CFlowPktInfo *  lp=node->m_pkt_info;
     CPacketDescriptor   * desc=&lp->m_pkt_indication.m_desc;
 
     /* set option type and update ip header length */
-    IPHeader * ipv4=(IPHeader *)(mp1 + 14);
+    IPHeader * ipv4=(IPHeader *)(mp1 + m_pkt_indication.getFastIpOffsetFast());
     if (unlikely (m_pkt_indication.is_ipv6()) ) {
-        IPv6Header * ipv6=(IPv6Header *)(mp1 + 14);
+        IPv6Header * ipv6=(IPv6Header *)ipv4;
         uint8_t save_header= ipv6->getNextHdr();
         ipv6->setNextHdr(RX_CHECK_V6_OPT_TYPE);
          ipv6->setHopLimit(TTL_RESERVE_DUPLICATE);
@@ -131,9 +144,13 @@ void CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
     }
 
 
-    /* update checksum for IPv4, split across 2 mbufs */
+    /* Update the checksum over the base IPv4 header and all options. */
     if (likely ( ! m_pkt_indication.is_ipv6()) ) {
+#ifdef __APPLE__
+        if (m->ol_flags & RTE_MBUF_F_TX_IP_CKSUM) {
+#else
         if (CGlobalInfo::m_options.preview.getChecksumOffloadEnable()) {
+#endif
             ipv4->myChecksum = 0;
             char * tcp_udp=move_to+old_ipv4_header_len-IPHeader::DefaultSize;
             /* update TCP/UDP checksum */
@@ -154,10 +171,13 @@ void CFlowPktInfo::do_generate_new_mbuf_rxcheck(rte_mbuf_t * m,
     }
 
 
+#ifndef __APPLE__
     /* link new mbuf */
     new_mbuf->next = m->next;
     new_mbuf->nb_segs++;
     m->next = new_mbuf;
     m->nb_segs++;
     m->pkt_len += opt_len;
+#endif
+    return true;
 }

@@ -100,14 +100,16 @@ struct __rte_packed_begin sync_msg {
 	struct tstamp       origin_tstamp;
 } __rte_packed_end;
 
-struct flow_stat_payload_header {
+// This trailer can start at any byte offset in the UDP payload.
+struct __rte_packed_begin flow_stat_payload_header {
     uint8_t magic;
     uint8_t flow_seq;
     uint16_t hw_id;
     uint32_t seq;
     uint64_t time_stamp;
     bool is_valid_ts(hr_time_t now);
-};
+} __rte_packed_end;
+static_assert(sizeof(flow_stat_payload_header) == 16, "Unexpected latency trailer layout");
 
 struct __rte_packed_begin flow_stat_payload_header_ieee_1588 {
     /*

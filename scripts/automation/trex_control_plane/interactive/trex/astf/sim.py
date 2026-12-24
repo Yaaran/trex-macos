@@ -20,12 +20,8 @@ import subprocess
 import re
 import tempfile
 import signal
-from trex.utils.common import get_current_user
 from .trex_astf_profile import *
 from .cap_handling import CPcapFixTime, is_udp_pcap, pcap_cut_udp
-
-
-DEFAULT_OUT_JSON_FILE = "/tmp/astf_sim_%s.json" % get_current_user()
 
 
 def is_valid_file(filename):
@@ -81,7 +77,7 @@ def execute_bp_sim(opts):
     if opts.pcap:
         exe += ["--pcap"]
 
-    cmd = exe + ['--tcp_cfg', DEFAULT_OUT_JSON_FILE, '-o', opts.output_file]+args
+    cmd = exe + ['--tcp_cfg', opts.profile_json, '-o', opts.output_file]+args
 
     if opts.full:
         cmd = cmd + ['--full', '-d', str(opts.duration)]
@@ -93,7 +89,7 @@ def execute_bp_sim(opts):
         print ("executing {0}".format(' '.join(cmd)))
 
     with tempfile.TemporaryFile('w+') as out:
-        rc = subprocess.call(' '.join(cmd), stdout = out, stderr = subprocess.STDOUT, shell = True)
+        rc = subprocess.call(cmd, stdout=out, stderr=subprocess.STDOUT)
 
         out.seek(0)
         output = out.read()
@@ -283,7 +279,7 @@ def main(args=None):
             if not opts.rtt:
                 input_pcap = CPcapFixTime(opts.input_file)
                 opts.rtt = input_pcap.calc_rtt() * 1000
-            opts.cmd = '"--rtt=%s"' % (opts.rtt * 1000)
+            opts.cmd = '--rtt=%s' % (opts.rtt * 1000)
 
     else:
         tunable_dict = {}
@@ -318,15 +314,14 @@ def main(args=None):
             profile.print_stats()
             return
 
-    f = open(DEFAULT_OUT_JSON_FILE, 'w')
-    f.write(str(profile.to_json_str()).replace("'", "\""))
-    f.close()
-
-    # if the path is not the same - handle the switch
-    if os.path.normpath(opts.bp_sim_path) == os.path.normpath(os.getcwd()):
-        execute_inplace(opts)
-    else:
-        execute_with_chdir(opts)
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as f:
+        f.write(profile.to_json_str())
+        f.flush()
+        opts.profile_json = os.path.abspath(f.name)
+        if sys.platform == 'darwin' or os.path.normpath(opts.bp_sim_path) == os.path.normpath(os.getcwd()):
+            execute_inplace(opts)
+        else:
+            execute_with_chdir(opts)
 
     if opts.fix_timing:
         proc_file = opts.output_file

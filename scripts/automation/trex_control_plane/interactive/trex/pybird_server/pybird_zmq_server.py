@@ -3,7 +3,6 @@ from functools import partial
 import json
 import logging.handlers
 import logging
-import socket
 import hashlib
 from argparse import *
 import errno
@@ -27,15 +26,17 @@ class InvalidHandler(Exception): pass
 
 class BirdWrapper:
 
-    def __init__(self):
-        self.pybird = PyBird()
+    def __init__(self, pybird=None):
+        self.pybird = pybird if pybird is not None else PyBird()
         self.prev_md5s = LRU_cache(maxlen=5)        # store previous configs like: {'md5_key': bird_cfg_string }
-        self._config_fragments = {'md5': None, 'frags': []}
+        self._config_fragments = None
         self.bird_methods = {   'connect': {'method_ptr': self.connect, 'is_command': False},
                                 'get_config': {'method_ptr': self.get_config, 'is_command': False},
                                 'set_config': {'method_ptr': self.set_config, 'is_command': True},
                                 'set_empty_config': {'method_ptr': self.set_empty_config, 'is_command': True},
                                 'get_protocols_info': {'method_ptr': self.get_protocols_info, 'is_command': False},
+                                'get_status': {'method_ptr': self.get_status, 'is_command': False},
+                                'get_routes_info': {'method_ptr': self.get_routes_info, 'is_command': False},
                                 'disconnect': {'method_ptr': self.disconnect, 'is_command': False},
                                 }
         try:
@@ -46,14 +47,10 @@ class BirdWrapper:
             print("Error occurred while reading from bird current cfg in the first time: %s" % e)
             self._current_md5 = -1  # signify no md5 loaded
 
-    def __del__(self):
-        self.logger.info('***IN BIRD WRAPPER DTOR***')
-        self.execute('disconnect', [])
-
     def parse_req_msg(self, JSON_req):
+        req_id = None
         try:
             req = json.loads(JSON_req)
-            req_id = 'null'
             if (type(req) != type({})):
                 raise ParseException("Expected dictionary got: '%s' " % type(req))
             json_rpc_keys = {'jsonrpc', 'id', 'method'}
@@ -81,52 +78,52 @@ class BirdWrapper:
     def get_protocols_info(self, params):
         return self.pybird.get_protocols_info()
 
-    def set_config(self ,params):
-        first, last = params.get('frag_first'), params.get('frag_last')
-        fragment = params['fragment']
-        md5 = params.get('md5')
-        
-        self._config_fragments['frags'].append(fragment)
+    def get_status(self, params):
+        status = self.pybird.get_bird_status()
+        return {key: str(value) for key, value in status.items()}
 
-        if first and last:
-            return self._set_new_config(fragment)
-        elif first:
-            self._config_fragments['md5'] = md5
-        elif last:
-            all_cfg = ''.join(self._config_fragments['frags'])
-            md5 = self._config_fragments['md5']
-            return self._set_new_config(all_cfg, md5)
-        return 'send_another_frag'  # middle fragment
+    def get_routes_info(self, params):
+        return self.pybird.get_routes_info()
+
+    def cancel_upload(self):
+        self._config_fragments = None
+
+    def set_config(self ,params):
+        if params.get('frag_first'):
+            self._config_fragments = {'md5': params.get('md5'), 'frags': []}
+        upload = self._config_fragments
+        if upload is None or not isinstance(params.get('fragment'), str):
+            raise InvalidParams()
+        upload['frags'].append(params['fragment'])
+        if not params.get('frag_last'):
+            return 'send_another_frag'
+        self.cancel_upload()
+        return self._set_new_config(''.join(upload['frags']), upload['md5'])
 
     def set_empty_config(self, params):
         # In set_empty_config, we don't need to compare cache since
         # we are not uploading any long configuration file (unlike in set_config),
         # rather this is just an RPC call.
         # However, this changes the configuration, and as such self._current_md5 needs to be cleared.
+        self.cancel_upload()
+        result = self.pybird.set_empty_config()
         self._current_md5 = None
-        return self.pybird.set_empty_config()
+        return result
 
     def _set_new_config(self, config, md5=None):
-        if md5 is None:
-            if type(config) is str:
-                config = config.encode('utf-8')
-            md5 = hashlib.md5(config).hexdigest()
-
-        self._config_fragments['frags'] = []       # reset fragments config
-        self._config_fragments['md5'] = None
+        config = config.encode('utf-8')
+        digest = hashlib.md5(config).hexdigest()
+        if md5 is not None and md5 != digest:
+            raise InvalidParams()
+        md5 = digest
         cached = self._is_md5_cached(md5)
-
         if 'Already configured' in cached:
             return cached
-        elif 'Found configuration in cache' in cached:
+        res = self.pybird.set_config(self.prev_md5s.get(md5, config))
+        if 'Configured successfully' in res:
             self._current_md5 = md5
-            return cached + self.pybird.set_config(self.prev_md5s[md5])
-        else:
-            res = self.pybird.set_config(config)  # return a string
-            if 'Configured successfully' in res:
-                self._current_md5 = md5
-                self.prev_md5s[md5] = config           # new md5, cache it
-            return res
+            self.prev_md5s[md5] = config
+        return cached + res
 
     def _is_md5_cached(self, md5):
         if md5 == self._current_md5:
@@ -179,7 +176,7 @@ class BirdWrapper:
             elif hasattr(e, 'message'):
                 response = self.create_error_response(
                     -32098, 'Bird Server: '+str(e.message), req_id)
-            elif (is_python(3)):
+            elif sys.version_info[0] >= 3:
                 response = self.create_error_response(
                     -32096, 'Bird Server: '+str(e), req_id)
             else:
@@ -190,21 +187,23 @@ class BirdWrapper:
 
 
 def rand_32_bit():
-    return rand.randint(0, 0xFFFFFFFF)
+    return rand.randint(1, 0xFFFFFFFF)
 
 
 class BirdServer():
 
     SERVER_VERSION = "1.0"  # need to sync with bird zmq client
 
-    def __init__(self, args, port = 4509):
-        self._build_logger()
+    def __init__(self, args, port=4509, pybird=None):
+        self._build_logger(args)
         self.logger.info('***Bird Server is starting***')
         self.port = port
+        self.bird_wrapper = BirdWrapper(pybird)
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
-
-        self.socket.bind("tcp://*:"+str(port))
+        self.socket.linger = 0
+        host = '127.0.0.1' if sys.platform == 'darwin' else '*'
+        self.socket.bind("tcp://%s:%s" % (host, port))
         self.logger.info('Listening on port: %d' % self.port)
 
         self.connection_methods    = {'shut_down': self.shut_down,
@@ -216,22 +215,9 @@ class BirdServer():
         self.is_connected          = False
         self.current_handler       = None  # store random 32bit number for current client
         self.connected_clients     = 0
-        self.bird_wrapper          = BirdWrapper()
         self.zipper = ZippedMsg()
 
-        try:
-            self.IP_address = socket.gethostbyname(socket.gethostname())
-        except:
-            self.IP_address = '0.0.0.0'
-        self.logger.info('Server IP address: %s' % self.IP_address)
-
-    def __del__(self):
-        try:
-            self.logger.info('***IN BirdServer DTOR***')
-            self._close_conn()
-            self.logger.info('***DONE DTOR***')
-        except Exception as e:
-            self.logger.warning(e)
+        self.logger.info('Server bind address: %s' % host)
 
     def _close_conn(self):
         if self.socket is not None:
@@ -241,7 +227,7 @@ class BirdServer():
             self.logger.info('Destroying context!')
             self.context.destroy()
 
-    def _build_logger(self):
+    def _build_logger(self, args):
         self.logger = logging.getLogger('pybird_server_logger')
         self.logger.setLevel(logging.INFO)
         console_h = logging.StreamHandler(sys.__stdout__)
@@ -274,7 +260,7 @@ class BirdServer():
                 BirdServer.SERVER_VERSION, params[0]))
 
     def acquire_client(self, params):
-        if self.current_handler:
+        if self.current_handler is not None:
             if params[0]:
                 self.logger.info("Warning: Forced acquire by client")
                 self.current_handler = rand_32_bit()  # forced acquire
@@ -283,15 +269,17 @@ class BirdServer():
         else:
             self.logger.info("Acquired new client")
             self.current_handler = rand_32_bit()
+        self.bird_wrapper.cancel_upload()
         return self.current_handler
 
     def release_client(self, params):
         if self.current_handler is not None:
             if self.current_handler == params[0]:
+                self.bird_wrapper.cancel_upload()
                 self.current_handler = None
                 return "Client released successfully"
             else:
-                raise InvalidHandler('Cannot release client with handler: "%s", working now with: "%s"' % (params[0], self.current_handler))
+                raise InvalidHandler('Cannot release another client')
         else:
             raise InvalidHandler("Cannot release client, server is not acquired to client")
 
@@ -305,7 +293,7 @@ class BirdServer():
             raise InvalidRequest("Cannot disconnect, client is not connected")
 
     def check_handler(self, params):
-        if params['handler'] != self.current_handler:
+        if self.current_handler is None or params['handler'] != self.current_handler:
             raise InvalidHandler('Cannot make a change while another client is handled')
 
     def recv_msg(self):
@@ -367,7 +355,7 @@ class BirdServer():
 
                 #  Send reply back to client
                     self.send_msg(json_response, to_compress=to_compress)
-                    if (method == 'shut_down'):
+                    if method == 'shut_down' and 'result' in response:
                         break
 
         except KeyboardInterrupt:

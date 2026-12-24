@@ -1,9 +1,11 @@
 
 import threading
 import tempfile
+import errno
+import io
 import select
 import shutil
-from subprocess import Popen
+import shlex
 import subprocess
 import base64
 import os
@@ -111,29 +113,40 @@ class CaptureMonitorWriterStdout(CaptureMonitorWriter):
     
 # a file monitor
 class CaptureMonitorWriterFile(CaptureMonitorWriter):
-    def __init__ (self, logger, filename):
-        self.logger      = logger
+    def __init__ (self, logger, filename, server, port):
+        self.logger = logger
+        self.filename = filename
+        self.context = self.socket = self.fileout = None
 
         self.logger.pre_cmd("Starting file capture monitor - '{0}'".format(filename))
-        self.logger.post_cmd(RC_OK())
 
         try:
-            host_ip = socket.gethostbyname(socket.gethostname())
+            # Ask the kernel for the source address toward this TRex server
+            # without sending a datagram. Local engines stay on loopback.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                route.connect((server, port))
+                host_ip = route.getsockname()[0]
 
             self.context = zmq.Context()
             self.socket = self.context.socket(zmq.PAIR)
-            self.socket.setsockopt(zmq.RCVTIMEO, 100)
-            zmq_port = self.socket.bind_to_random_port('tcp://*', min_port=5000)
+            self.socket.linger = 0
+            self.socket.bind('tcp://%s:*' % host_ip)
             cap_fmt = 'pcapng' if filename.lower().endswith('.pcapng') else 'pcap'
-            self.endpoint = 'tcp://{0}:{1}?{2}'.format(host_ip, zmq_port, cap_fmt)
+            self.endpoint = self.socket.getsockopt_string(zmq.LAST_ENDPOINT) + '?' + cap_fmt
 
-            self.fileout = open(filename, "wb")
-
-        except OSError as e:
+        except (OSError, zmq.ZMQError) as e:
             self.deinit()
             self.logger.post_cmd(RC_ERR(""))
             raise TRexError("failed to init file monitor {0}\n{1}".format(filename, str(e)))
 
+    def open(self):
+        # Don't truncate a file if the server rejects the filter or ports.
+        try:
+            self.fileout = open(self.filename, "wb")
+        except OSError as e:
+            self.logger.post_cmd(RC_ERR(""))
+            raise TRexError("Could not open capture file: %s" % e)
+        self.logger.post_cmd(RC_OK())
         self.logger.info(format_text("\n*** use 'capture monitor stop' to abort capturing... ***\n", 'bold'))
 
 
@@ -143,16 +156,10 @@ class CaptureMonitorWriterFile(CaptureMonitorWriter):
                 self.fileout.close()
                 self.fileout = None
 
-            if self.socket:
-                self.socket.close()
-                self.socket = None
-
-            if self.context:
-                self.context.destroy()
-                self.context = None
-
-        except OSError:
-            pass
+        finally:
+            if self.context is not None:
+                self.context.destroy(linger=0)
+                self.context = self.socket = None
 
 
     def fetch_pkts (self, limit = 100):
@@ -160,13 +167,29 @@ class CaptureMonitorWriterFile(CaptureMonitorWriter):
 
         try:
             while len(pkts) < limit:
-                pkt = self.socket.recv(1) # non-block recv
+                pkt = self.socket.recv(zmq.NOBLOCK)
                 pkts.append(pkt)
 
-        except zmq.ZMQError:
+        except zmq.Again:
             pass
 
         return pkts
+
+    def drain(self, received, expected):
+        # The last block can arrive after the stop RPC on the other socket.
+        # Older servers don't report the serialized size; wait for idle there.
+        deadline = time.monotonic() + 2
+        while expected is None or received < expected:
+            if self.socket.poll(100, zmq.POLLIN):
+                received += self.handle_pkts(self.fetch_pkts())
+            elif expected is None:
+                return
+            if time.monotonic() >= deadline:
+                break
+        if received != expected:
+            if expected is None:
+                raise TRexError('Timed out draining the capture monitor')
+            raise TRexError('Capture file received %d of %d bytes' % (received, expected))
 
 
     def handle_pkts (self, pkts):
@@ -183,22 +206,45 @@ class CaptureMonitorWriterFile(CaptureMonitorWriter):
         return byte_count
 
 
+class _CapturePipe(io.FileIO):
+    """Scapy expects each write to complete, even on a nonblocking FIFO."""
+    WRITE_TIMEOUT = 3.0
+
+    def write(self, data):
+        remaining = memoryview(data)
+        deadline = time.monotonic() + self.WRITE_TIMEOUT
+        while remaining:
+            written = super().write(remaining)
+            if written:
+                remaining = remaining[written:]
+                continue
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError('Timed out writing to the Wireshark pipe')
+            poll = select.poll()
+            poll.register(self.fileno(), select.POLLOUT)
+            poll.poll(max(1, int(timeout * 1000)))
+        return len(data)
+
+
 # a pipe based monitor
 class CaptureMonitorWriterPipe(CaptureMonitorWriter):
+    CONNECT_TIMEOUT = 30.0
+
     def __init__ (self, logger, start_ts):
         
         self.logger    = logger
-        self.fifo      = None
+        self.writer    = None
         self.start_ts  = start_ts
-        
-        # generate a temp fifo pipe
-        self.fifo_name = tempfile.mktemp()
+
+        self.pipe_dir = tempfile.TemporaryDirectory(prefix='trex-capture-')
+        self.fifo_name = os.path.join(self.pipe_dir.name, 'monitor.pcap')
         
         self.wireshark_pid = None
         
         try:
             self.logger.pre_cmd('Starting pipe capture monitor')
-            os.mkfifo(self.fifo_name)
+            os.mkfifo(self.fifo_name, 0o600)
             self.logger.post_cmd(RC_OK())
 
             # try to locate wireshark on the machine
@@ -206,97 +252,96 @@ class CaptureMonitorWriterPipe(CaptureMonitorWriter):
             
             # we found wireshark - try to launch a process
             if self.wireshark_exe:
-                self.wireshark_pid = self.launch_wireshark()
-                
-            # did we succeed ?
-            if not self.wireshark_pid:
-                self.logger.info(format_text("*** Please manually run 'wireshark -k -i {0}' ***".format(self.fifo_name), 'bold'))
-            
-            
-            # blocks until pipe is connected
+                self.launch_wireshark()
+            else:
+                self.logger.info(format_text("*** Please manually run: wireshark -k -i {0} ***".format(
+                    shlex.quote(self.fifo_name)), 'bold'))
+
             self.logger.pre_cmd("Waiting for Wireshark pipe connection")
-            self.fifo = os.open(self.fifo_name, os.O_WRONLY)
+            self.writer = RawPcapWriter(self._open_pipe(), linktype=1, sync=True)
+            self.writer._write_header(None)
             self.logger.post_cmd(RC_OK())
             
             self.logger.info(format_text('\n*** Capture monitoring started ***\n', 'bold'))
             
-            # open for write using a PCAP writer
-            self.writer = RawPcapWriter(self.fifo_name, linktype = 1, sync = True)
-            self.writer._write_header(None)
-            
-            # register a poller
             self.poll = select.poll()
-            self.poll.register(self.fifo, select.EPOLLERR)
-        
-            self.is_init = True
-                
-       
-        except KeyboardInterrupt as e:
+            self.poll.register(self.writer.fileno(), select.POLLERR | select.POLLHUP)
+            if self.wireshark_pid is not None:
+                # Keep a connected GUI open for inspection after capture stops.
+                threading.Thread(target=self.wireshark_pid.wait, daemon=True).start()
+
+        except BaseException as e:
             self.deinit()
+            child = self.wireshark_pid
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
             self.logger.post_cmd(RC_ERR(""))
-            raise TRexError("*** pipe monitor aborted...cleaning up")
-                
-        except OSError as e:
-            self.deinit()
-            self.logger.post_cmd(RC_ERR(""))
-            raise TRexError("failed to create pipe {0}\n{1}".format(self.fifo_name, str(e)))
-        
-       
+            if isinstance(e, KeyboardInterrupt):
+                raise TRexError("Wireshark pipe monitor aborted")
+            if isinstance(e, OSError):
+                raise TRexError("Could not start Wireshark pipe: {0}".format(e))
+            raise
+
+    def _open_pipe(self):
+        deadline = time.monotonic() + self.CONNECT_TIMEOUT
+        while True:
+            if self.wireshark_pid is not None:
+                rc = self.wireshark_pid.poll()
+                if rc is not None:
+                    raise TRexError('Wireshark exited before connecting to the pipe (status %d)' % rc)
+            try:
+                return _CapturePipe(self.fifo_name, 'wb', opener=lambda path, flags:
+                                    os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            if time.monotonic() >= deadline:
+                raise TRexError('Timed out waiting for a Wireshark pipe reader')
+            time.sleep(.05)
+
     def locate_wireshark (self):
         self.logger.pre_cmd('Trying to locate Wireshark')
-        wireshark_exe = shutil.which('wireshark')
-        self.logger.post_cmd(RC_OK() if wireshark_exe else RC_ERR())
-        
-        if not wireshark_exe:
-            return None
-            
-        dumpcap = os.path.join(os.path.dirname(wireshark_exe), 'dumpcap')
-        
-        self.logger.pre_cmd("Checking permissions on '{}'".format(dumpcap))
-        if not os.access(dumpcap, os.X_OK):
-            self.logger.post_cmd(RC_ERR('bad permissions on dumpcap'))
-            return None
-        
-        self.logger.post_cmd(RC_OK())
-        
-        return wireshark_exe
-        
-    # try to launch wireshark... returns true on success
+        configured = os.environ.get('TREX_WIRESHARK')
+        candidates = [configured] if configured else [shutil.which('wireshark')]
+        if sys.platform == 'darwin' and not configured:
+            candidates.extend(['/Applications/Wireshark.app', '~/Applications/Wireshark.app'])
+        for path in candidates:
+            if not path:
+                continue
+            path = os.path.realpath(os.path.expanduser(path))
+            if path.endswith('.app'):
+                path = os.path.join(path, 'Contents', 'MacOS', 'Wireshark')
+            dumpcap = os.path.join(os.path.dirname(path), 'dumpcap')
+            if all(os.path.isfile(p) and os.access(p, os.X_OK) for p in (path, dumpcap)):
+                self.logger.post_cmd(RC_OK())
+                return path
+        if configured:
+            raise TRexError('TREX_WIRESHARK must point to Wireshark.app or an executable beside dumpcap')
+        self.logger.post_cmd(RC_ERR())
+        return None
+
     def launch_wireshark (self):
-        
-        cmd = '{0} -k -i {1}'.format(self.wireshark_exe, self.fifo_name)
-        self.logger.pre_cmd("Launching '{0}'".format(cmd))
-                
-        try:
-            devnull = open(os.devnull, 'w')
-            self.wireshark_pid = Popen(cmd.split(),
-                                       stdout     = devnull,
-                                       stderr     = devnull,
-                                       stdin      = subprocess.PIPE,
-                                       preexec_fn = os.setpgrp,
-                                       close_fds  = True)
-                            
-            self.logger.post_cmd(RC_OK())
-            return True
-            
-        except OSError as e:
-            self.wireshark_pid = None
-            self.logger.post_cmd(RC_ERR())
-            return False
+        cmd = [self.wireshark_exe, '-k', '-i', self.fifo_name]
+        self.logger.pre_cmd("Launching '{0}'".format(shlex.join(cmd)))
+        self.wireshark_pid = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             stdin=subprocess.DEVNULL, start_new_session=True)
+        self.logger.post_cmd(RC_OK())
             
         
     def deinit (self):
         try:
-            if self.fifo:
-                os.close(self.fifo)
-                self.fifo = None
-                
-            if self.fifo_name:
-                os.unlink(self.fifo_name)
-                self.fifo_name = None
-                
+            if self.writer:
+                self.writer.close()
+                self.writer = None
         except OSError:
             pass
+        finally:
+            self.pipe_dir.cleanup()
             
 
        
@@ -307,6 +352,13 @@ class CaptureMonitorWriterPipe(CaptureMonitorWriter):
     def check_pipe (self):
         if self.poll.poll(0):
             raise TRexError('pipe has been disconnected')
+        if sys.platform == 'darwin':
+            # macOS can keep reporting a disconnected FIFO as writable.
+            # A zero-byte write reports EPIPE without changing the PCAP.
+            try:
+                os.write(self.writer.fileno(), b'')
+            except BrokenPipeError:
+                raise TRexError('pipe has been disconnected')
         
         
     def handle_pkts (self, pkts):
@@ -316,16 +368,16 @@ class CaptureMonitorWriterPipe(CaptureMonitorWriter):
         return self.handle_pkts_internal(pkts)
             
         
-    def handle_pkts_internal (self, pkts):
+    def handle_pkts_internal (self, pkts, decoded=False):
         
         byte_count = 0
         
         for pkt in pkts:
-            pkt_bin = base64.b64decode(pkt['binary'])
+            pkt_bin = pkt['binary'] if decoded else base64.b64decode(pkt['binary'])
             ts_sec, ts_usec = sec_split_usec(pkt['ts'] - self.start_ts)
             
             try:
-                self.writer._write_packet(pkt_bin, sec = ts_sec, usec = ts_usec)
+                self.writer._write_packet(pkt_bin, sec=ts_sec, usec=ts_usec, wirelen=pkt.get('wirelen'))
             except Exception as e:
                 raise TRexError('fail to write packets to pipe: {}'.format(str(e)))
                 
@@ -345,6 +397,9 @@ class CaptureMonitor(object):
         self.writer      = None
         self.capture_id  = None
         self.endpoint    = None
+        self.error       = None
+        self.pkt_count   = 0
+        self.byte_count  = 0
         
         self.tx_port_list = tx_port_list
         self.rx_port_list = rx_port_list
@@ -356,16 +411,18 @@ class CaptureMonitor(object):
         # try to launch
         try:
             self.__start()
-        except Exception as e:
-            self.__stop()
+        except BaseException:
+            # A writer can fail after the server has allocated a capture ID.
+            self.__finish(flush=False)
             raise
             
             
     def __start (self):
         # 'file:' type will use ZMQ endpoint
         if self.mon_type.startswith('file:'):
-            output_filename = self.mon_type.split('file:')[1]
-            self.writer = CaptureMonitorWriterFile(self.logger, output_filename)
+            output_filename = self.mon_type[len('file:'):]
+            self.writer = CaptureMonitorWriterFile(self.logger, output_filename,
+                                                   self.client.ctx.server, self.client.ctx.sync_port)
 
             self.rate_pps = 0
             self.endpoint = self.writer.endpoint
@@ -387,58 +444,62 @@ class CaptureMonitor(object):
 
         # create a writer
         if self.writer:
-            pass
+            self.writer.open()
         elif self.mon_type == 'compact':
             self.writer = CaptureMonitorWriterStdout(self.logger, True, start_ts)
         elif self.mon_type == 'verbose':
             self.writer = CaptureMonitorWriterStdout(self.logger, False, start_ts)
         elif self.mon_type == 'pipe':
             self.writer = CaptureMonitorWriterPipe(self.logger, start_ts)
-            self.cmd_lock = None
         else:
             raise TRexError('Internal error: unknown writer type')
 
         # start the fetching thread
-        self.t = threading.Thread(target = self.__thread_cb)
-        self.t.setDaemon(True)
+        self.t = threading.Thread(target=self.__thread_cb, daemon=True)
         self.active = True
         self.t.start()
   
             
-    # internal stop
-    def __stop (self):
+    def __finish(self, flush):
+        try:
+            if self.capture_id is not None:
+                # The callback runs after the server stops accepting packets
+                # and flushes its buffers, before the capture ID is removed.
+                status = {}
+                def on_flush(endpoint):
+                    status.update(self.client.get_capture_status()[self.capture_id])
 
-        # stop the thread
-        if self.t and self.t.is_alive():
-            self.active = False
-            self.t.join()
-            self.t = None
-            
-        # deinit the writer
-        if self.writer:
-            self.writer.deinit()
-            self.writer = None
-            
-           
+                streaming = flush and self.endpoint
+                # On an orderly stop, collect any FIFO packets still waiting
+                # for the next fetch. stop_capture returns decoded bytes.
+                remaining = [] if flush and self.mon_type == 'pipe' and not self.active else None
+                with self.logger.supress():
+                    self.client.stop_capture(self.capture_id, output=remaining,
+                                             endpoint_cb=on_flush if streaming else None)
+                if streaming:
+                    self.writer.drain(self.byte_count, status.get('stream_bytes'))
+                elif remaining:
+                    self.byte_count += self.writer.handle_pkts_internal(remaining, decoded=True)
+                    self.pkt_count += len(remaining)
+        finally:
+            if self.writer:
+                self.writer.deinit()
+                self.writer = None
+
     # user call for stop (adds log)
     def stop (self):
         self.logger.pre_cmd("Stopping capture monitor")
-        
-        try:
-            self.__stop()
-        except Exception as e:
-            self.logger.post_cmd(RC_ERR(""))
-            raise
-        
-        self.logger.post_cmd(RC_OK())
+        self.active = False
+        self.t.join()
+        self.logger.post_cmd(RC_ERR(self.error) if self.error else RC_OK())
 
 
-    def get_mon_row (self):
+    def get_mon_row (self, status):
             
         return [self.capture_id,
                 format_text('ACTIVE' if self.t.is_alive() else 'DEAD', 'bold'),
-                format_num(self.matched, compact = False),
-                self.pkt_count,
+                format_num(status['matched'], compact = False),
+                status['fetched'] if self.endpoint else self.pkt_count,
                 format_num(self.byte_count, suffix = 'B'),
                 ', '.join([str(x) for x in self.tx_port_list] if self.tx_port_list else '-'),
                 ', '.join([str(x) for x in self.rx_port_list] if self.rx_port_list else '-'),
@@ -456,7 +517,7 @@ class CaptureMonitor(object):
 
     # sleeps with high freq checks for active
     def __sleep (self):
-        for _ in range(5):
+        for _ in range(1 if self.mon_type == 'pipe' else 5):
             if not self.active:
                 return False
                 
@@ -486,35 +547,19 @@ class CaptureMonitor(object):
     
     def __thread_cb (self):
         try:
-            self.__thread_main_loop()
-        
-        # common errors
-        except TRexError as e:
-            self.logger.error(format_text("\n\nMonitor has encountered the following error: '{}'\n".format(e.brief()), 'bold'))
-            self.logger.error(format_text("\n*** monitor is inactive - please restart the monitor ***\n", 'bold'))
-            self.logger.prompt_redraw()
-            
-        # unexpected errors
+            try:
+                self.__thread_main_loop()
+            finally:
+                self.__finish(flush=True)
         except Exception as e:
-            self.logger.error("\n\n*** A fatal internal error has occurred: '{}'\n".format(str(e)))
-            self.logger.error(format_text("\n*** monitor is inactive - please restart the monitor ***\n", 'bold'))
+            self.error = e.brief() if isinstance(e, TRexError) else str(e)
+            self.logger.error(format_text("\nCapture monitor stopped: %s\n" % self.error, 'bold'))
             self.logger.prompt_redraw()
-
         finally:
-            try: # to remove the capture as best effort
-                with self.logger.supress():
-                    self.client.stop_capture(self.capture_id)
-            except:
-                pass
-            if self.writer:
-                self.writer.deinit()
-                self.writer = None
+            self.active = False
             
             
     def __thread_main_loop (self):
-        self.pkt_count  = 0
-        self.byte_count = 0
-        
         while self.active:
             
             # sleep - if interrupt by graceful shutdown - go out
@@ -533,7 +578,11 @@ class CaptureMonitor(object):
                     raise TRexError('client has been disconnected')
                     
                 if not self.endpoint:
-                    rc = self.client._transmit("capture", params = {'command': 'fetch', 'capture_id': self.capture_id, 'pkt_limit': 10})
+                    # Keep stdout readable, but drain the whole cyclic buffer
+                    # on each Wireshark poll to avoid dropping ordinary bursts.
+                    limit = self.rate_pps if self.mon_type == 'pipe' else 10
+                    rc = self.client._transmit("capture", params={'command': 'fetch', 'capture_id': self.capture_id,
+                                                                  'pkt_limit': limit, 'snaplen': self.snaplen or 0})
                     if not rc:
                         raise TRexError(rc)
 
@@ -626,7 +675,9 @@ class CaptureManager(object):
     def stop (self):
         if self.monitor:
             self.monitor.stop()
+            error = self.monitor.error
             self.monitor = None
+            return error
 
         
     # main entry point for parsing commands from console
@@ -649,7 +700,11 @@ class CaptureManager(object):
         if not line:
             line = "show"
 
-        opts = self.parser.parse_args(line.split())
+        try:
+            args = shlex.split(line)
+        except ValueError as e:
+            raise TRexError(str(e))
+        opts = self.parser.parse_args(args)
 
         # call the handler
         self.cmds[opts.commands](opts)
@@ -662,32 +717,37 @@ class CaptureManager(object):
         elif opts.record_cmd == 'stop':
             self.parse_record_stop(opts)
         else:
-            self.record_parser.formatted_error("too few arguments")
+            raise TRexError("Expected 'capture record start' or 'capture record stop'")
             
             
     def parse_record_start (self, opts):
         if not opts.tx_port_list and not opts.rx_port_list:
-            self.record_start_parser.formatted_error('please provide either --tx or --rx')
-            return
+            raise TRexError('please provide either --tx or --rx')
 
         rc = self.c.start_capture(opts.tx_port_list, opts.rx_port_list, opts.limit, mode = 'fixed', bpf_filter = opts.filter, endpoint = opts.endpoint, snaplen = opts.snaplen)
         
         self.logger.info(format_text("*** Capturing ID is set to '{0}' ***".format(rc['id']), 'bold'))
-        self.logger.info(format_text("*** Please call 'capture record stop --id {0} -o <out.pcap>' when done ***\n".format(rc['id']), 'bold'))
+        target = opts.endpoint.partition('?')[0]
+        save = ' -o <output file>' if not target or target.endswith('/') else ''
+        self.logger.info(format_text("*** Please call 'capture record stop --id {0}{1}' when done ***\n".format(rc['id'], save), 'bold'))
 
         
     def parse_record_stop (self, opts):
-        ids = self.c.get_capture_status().keys()
+        captures = self.c.get_capture_status()
         
         if self.monitor and (opts.capture_id == self.monitor.get_capture_id()):
-            self.record_stop_parser.formatted_error("'{0}' is a monitor, please use 'capture monitor stop'".format(opts.capture_id))
-            return
+            raise TRexError("'{0}' is a monitor, please use 'capture monitor stop'".format(opts.capture_id))
             
-        if opts.capture_id not in ids:
-            self.record_stop_parser.formatted_error("'{0}' is not an active capture ID".format(opts.capture_id))
-            return
-            
-        self.c.stop_capture(opts.capture_id, opts.output_filename)
+        if opts.capture_id not in captures:
+            raise TRexError("'{0}' is not an active capture ID".format(opts.capture_id))
+
+        output = opts.output_filename
+        endpoint = captures[opts.capture_id].get('endpoint')
+        if output is not None and endpoint and not endpoint.startswith('file:///'):
+            raise TRexError('The capture is streaming to a socket; omit -o when stopping it')
+        if output is None and endpoint:
+            output = []  # wait for the endpoint to finish writing
+        self.c.stop_capture(opts.capture_id, output)
 
             
     # monitor methods
@@ -697,7 +757,7 @@ class CaptureManager(object):
         elif opts.mon_cmd == 'stop':
             self.parse_monitor_stop(opts)
         else:
-            self.monitor_parser.formatted_error("too few arguments")
+            raise TRexError("Expected 'capture monitor start' or 'capture monitor stop'")
             
             
     def parse_monitor_start (self, opts):
@@ -711,30 +771,27 @@ class CaptureManager(object):
             mon_type = 'file' + ':' + opts.output_filename
             
         if not opts.tx_port_list and not opts.rx_port_list:
-            self.monitor_start_parser.formatted_error('please provide either --tx or --rx')
-            return
+            raise TRexError('please provide either --tx or --rx')
         
         if self.monitor:
             if self.monitor.is_active():
                 self.logger.info(format_text('*** Stopping old monitor to open new one. ***', 'bold'))
-            self.monitor.stop()
-            self.monitor = None
+            self.parse_monitor_stop(opts)
             
         self.monitor = CaptureMonitor(self.c, self.cmd_lock, opts.tx_port_list, opts.rx_port_list, 100, mon_type, opts.filter, opts.snaplen)
         
     
     def parse_monitor_stop (self, opts):
-        if self.monitor:
-            self.monitor.stop()
-            self.monitor = None
+        error = self.stop()
+        if error:
+            raise TRexError(error)
             
         
     def parse_clear (self, opts):
-        if self.monitor:
-            self.monitor.stop()
-            self.monitor = None
-            
+        error = self.stop()
         self.c.remove_all_captures()
+        if error:
+            raise TRexError(error)
         
         
         
@@ -754,8 +811,7 @@ class CaptureManager(object):
         for capture_id, elem in data.items():
 
             if self.monitor and (self.monitor.get_capture_id() == capture_id):
-                self.monitor.matched = elem['matched']
-                row = self.monitor.get_mon_row()
+                row = self.monitor.get_mon_row(elem)
                 mon_table.add_rows([row], header=False)
 
             else:

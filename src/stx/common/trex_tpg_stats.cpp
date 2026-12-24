@@ -385,6 +385,12 @@ void TPGRxCtx::spawn_thread(const std::string& name, std::function<void(TPGRxCtx
         throw TrexException("Context is already allocating/deallocating.");
     }
 
+#ifdef __APPLE__
+    m_thread = new std::thread([this, name, func] {
+        pthread_setname_np(name.c_str());
+        func(this);
+    });
+#else
     m_thread = new std::thread(func, this); // This will throw if it fails
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -396,6 +402,7 @@ void TPGRxCtx::spawn_thread(const std::string& name, std::function<void(TPGRxCtx
         throw TrexException("Error setting affinity for allocating thread");
     }
     pthread_setname_np(thread_handle, name.c_str());
+#endif
     m_thread->detach();
 }
 

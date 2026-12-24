@@ -1,5 +1,19 @@
 #include "mbuf.h"
 
+#ifdef __APPLE__
+#include <rte_errno.h>
+
+int trex_tunnel_offset = -1;
+
+void trex_register_mbuf_fields() {
+    const rte_mbuf_dynfield field = {"trex_tunnel_context", sizeof(void *), alignof(void *), 0};
+    trex_tunnel_offset = rte_mbuf_dynfield_register(&field);
+    if (trex_tunnel_offset < 0) {
+        rte_exit(EXIT_FAILURE, "Cannot register TRex tunnel context: %s\n", rte_strerror(rte_errno));
+    }
+}
+#endif
+
 /*
  Hanoh Haim
  Cisco Systems, Inc.
@@ -41,7 +55,13 @@ rte_mempool_t * utl_rte_mempool_create(const char  *name,
                                        bool is_hugepages){
     char buffer[100];
     sprintf(buffer,"%s-%d",name,socket_id);
+#ifdef __APPLE__
+    // Keep DMA-capable objects for both PCIPass (PA) and mlx5 (VA).
+    // NO_IOVA_CONTIG marks the pool NON_IO even on Darwin without hugepages.
+    const unsigned flags = 0;
+#else
     unsigned flags = is_hugepages ? 0 : MEMPOOL_F_NO_IOVA_CONTIG;
+#endif
     //printf("Creating pool: %s, count: %u, size: %u, flags: %u\n", name, n, elt_size, flags);
 
     rte_mempool_t *  res=

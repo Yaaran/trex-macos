@@ -34,6 +34,7 @@
  * 
  */
 void mbuf_to_buffer(uint8_t *dest, const rte_mbuf_t *m);
+uint32_t mbuf_to_buffer(uint8_t *dest, const rte_mbuf_t *m, uint32_t caplen);
 
 
 /**
@@ -62,7 +63,8 @@ public:
     /**
      * generate a packet from MBUF
      */
-    TrexPkt(const rte_mbuf_t *m, int port = -1, origin_e origin = ORIGIN_NONE, uint64_t index = 0);
+    TrexPkt(const rte_mbuf_t *m, int port = -1, origin_e origin = ORIGIN_NONE,
+            uint64_t index = 0, uint16_t snaplen = 0);
     
     /**
      * duplicate an existing packet
@@ -85,13 +87,13 @@ public:
     /* slow path and also RVO - pass by value is ok */
     Json::Value to_json(uint16_t snaplen=0) const {
         Json::Value output;
-        uint16_t caplen = (snaplen == 0 || m_size < snaplen) ? m_size : snaplen;
+        uint32_t caplen = (snaplen == 0 || m_size < snaplen) ? m_size : snaplen;
 
         output["ts"]      = m_timestamp;
         output["binary"]  = base64_encode(m_raw, caplen);
         output["port"]    = m_port;
         output["index"]   = Json::UInt64(m_index);
-        output["wirelen"] = m_size;
+        output["wirelen"] = m_wirelen;
 
         switch (m_origin) {
         case ORIGIN_TX:
@@ -122,7 +124,7 @@ public:
         return m_port;
     }
  
-    uint16_t get_size() const {
+    uint32_t get_size() const {
         return m_size;   
     }
     
@@ -133,7 +135,8 @@ public:
 private:
 
     uint8_t   *m_raw;
-    uint16_t   m_size;
+    uint32_t   m_size;
+    uint32_t   m_wirelen;
     dsec_t     m_timestamp;
     origin_e   m_origin;
     int        m_port;
@@ -173,7 +176,8 @@ public:
     void push(const rte_mbuf_t *m,
               int port = -1,
               TrexPkt::origin_e origin = TrexPkt::ORIGIN_NONE,
-              uint64_t pkt_index = 0);
+              uint64_t pkt_index = 0,
+              uint16_t snaplen = 0);
     
     /**
      * push an existing packet structure 

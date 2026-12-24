@@ -25,6 +25,9 @@ limitations under the License.
 #include "trex_messaging.h"
 #include "msg_manager.h"
 #include "publisher/trex_publisher.h"
+#if defined(__APPLE__) && defined(RTE_DPDK)
+#include "trex_darwin_routes.h"
+#endif
 
 
 TrexPort::TrexPort(uint8_t port_id) : m_dp_events(this) {
@@ -66,6 +69,9 @@ TrexPort::acquire(const std::string &user, uint32_t session_id, bool force) {
     bool used_force = !get_owner().is_free() && force;
 
     if (get_owner().is_free() || force) {
+#if defined(__APPLE__) && defined(RTE_DPDK)
+        trex_tx_routes[m_port_id].clear();
+#endif
         get_owner().own(user, session_id);
         cancel_rx_cfg_tasks();
 
@@ -101,6 +107,9 @@ TrexPort::release(void) {
     data["who"]        = get_owner().get_name();
     data["session_id"] = get_owner().get_session_id();
 
+#if defined(__APPLE__) && defined(RTE_DPDK)
+    trex_tx_routes[m_port_id].clear();
+#endif
     get_owner().release();
     cancel_rx_cfg_tasks();
 

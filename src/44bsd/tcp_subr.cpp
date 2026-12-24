@@ -185,6 +185,18 @@ static struct cc_algo *cc_algo_list[] = {
     &cubic_cc_algo
 };
 
+#ifdef __APPLE__
+// The default MSS assumes IPv4 on a 1500-byte link. Account for each
+// flow's actual IP header; tcp_output subtracts TCP options separately.
+static inline void limit_tcp_mss(CTcpCb &tcp) {
+    const auto &pkt = tcp.m_flow->m_template;
+    const uint16_t headers = pkt.m_offset_l4 - pkt.m_offset_ip + TCP_HEADER_LEN;
+    const uint16_t mtu = CGlobalInfo::m_options.m_port_mtu;
+    if (mtu > headers && tcp.t_maxseg > mtu - headers)
+        tcp.t_maxseg = mtu - headers;
+}
+#endif
+
 void CTcpFlow::init(){
     /* build template */
     CFlowBase::init();
@@ -204,6 +216,9 @@ void CTcpFlow::init(){
         .tcp_ticks = &m_pctx->m_ctx->tcp_now
     };
     tcp_inittcpcb(&m_tcp, &init_param);
+#ifdef __APPLE__
+    limit_tcp_mss(m_tcp);
+#endif
 
     if (m_template.is_tcp_tso()){
         /* to cache the info*/
@@ -445,6 +460,9 @@ void set_tcp_info(struct CTcpCb& m_tcp, CTcpTuneables *tune) {
     if (tune->is_valid_field(CTcpTuneables::tcp_mss_bit) ) {
         m_tcp.m_tuneable_flags |= TUNE_MSS;
         m_tcp.t_maxseg = tune->m_tcp_mss;
+#ifdef __APPLE__
+        limit_tcp_mss(m_tcp);
+#endif
     }
 
     if (tune->is_valid_field(CTcpTuneables::tcp_initwnd_bit) ) {
@@ -1638,8 +1656,17 @@ void CFlowTemplate::learn_ipv6_headers_from_network(IPv6Header * net_ipv6){
     IPv6Header *ipv6=(IPv6Header *)(p+m_offset_ip);
     ipv6->setSourceIpv6Raw((uint8_t*)&net_ipv6->myDestination[0]);
     ipv6->setDestIpv6Raw((uint8_t*)&net_ipv6->mySource[0]);
+    update_ipv6_checksum(ipv6);
+}
 
-    /* recalculate */
+void CFlowTemplate::set_client_ipv6_prefix(const uint8_t *prefix) {
+    assert(m_is_ipv6);
+    auto *ipv6 = reinterpret_cast<IPv6Header *>(m_template_pkt + m_offset_ip);
+    memcpy(ipv6->mySource, prefix, 12);
+    update_ipv6_checksum(ipv6);
+}
+
+void CFlowTemplate::update_ipv6_checksum(IPv6Header *ipv6) {
     if (m_offload_flags & OFFLOAD_TX_CHKSUM){
         if (is_tcp()) {
             m_l4_pseudo_checksum = rte_ipv6_phdr_cksum((struct rte_ipv6_hdr *)ipv6,(RTE_MBUF_F_TX_IPV6 | RTE_MBUF_F_TX_TCP_CKSUM));
@@ -1661,6 +1688,17 @@ void CFlowTemplate::server_update_mac(uint8_t *pkt, CPerProfileCtx * pctx, tvpid
     } else {
         /* otherwise, use macs configured and/or resolved from gateway */
         memcpy(m_template_pkt,CGlobalInfo::m_options.get_dst_src_mac_addr(port_id),12);
+    }
+}
+
+static inline void write_astf_tags(uint8_t *p, const tunnel_cfg_data_t &tunnel, uint16_t protocol) {
+    const uint16_t words[] = {htons(tunnel.m_outer_tpid), htons(tunnel.m_outer_vlan),
+                              htons(0x8100), htons(tunnel.m_vlan), htons(protocol)};
+    if (tunnel.m_outer_vlan) {
+        memcpy(p, words, sizeof(words));
+    } else {
+        memcpy(p, words, 2);
+        memcpy(p + 2, words + 3, 4);
     }
 }
 
@@ -1713,9 +1751,8 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
             }
         }
 
-        if (m_tunnel_data.m_vlan){
-            vlan_offset=4;
-        }
+        if (m_tunnel_data.m_vlan)
+            vlan_offset = m_tunnel_data.m_outer_vlan ? 8 : 4;
         m_offset_ip  = 14+vlan_offset + mpls_offset;
         m_offset_l4 = m_offset_ip + 20;
         uint8_t tunnel_offset = mpls_offset;
@@ -1726,7 +1763,7 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
         if (vlan_offset==0 && mpls_offset == 0){
             memcpy(p,default_ipv4_header,sizeof(default_ipv4_header) );
         } else {
-            memcpy(p,default_ipv4_header,sizeof(12) );
+            memcpy(p,default_ipv4_header,12);
         }
 
         // Check MPLS
@@ -1746,14 +1783,8 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
             memcpy(p+18, default_ipv4_header,ETH_HDR_LEN);
         }
 
-        if(vlan_offset==4){
-            const uint8_t next_vlan[2]={0x81,00};
-            memcpy(p+12+tunnel_offset,next_vlan,2);
-            VLANHeader vlan_head;
-            vlan_head.setVlanTag(m_tunnel_data.m_vlan);
-            vlan_head.setNextProtocolFromHostOrder(0x0800);
-            memcpy(p+14+tunnel_offset,vlan_head.getPointer(),4);
-        }
+        if (vlan_offset)
+            write_astf_tags(p + 12 + tunnel_offset, m_tunnel_data, 0x0800);
         memcpy(p+m_offset_ip,default_ipv4_header+14,sizeof(default_ipv4_header)-14);
         /* set default value */
         IPHeader *lpIpv4=(IPHeader *)(p+m_offset_ip);
@@ -1775,9 +1806,8 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
             }
         }
 
-        if (m_tunnel_data.m_vlan) {
-            vlan_offset=4;
-        }
+        if (m_tunnel_data.m_vlan)
+            vlan_offset = m_tunnel_data.m_outer_vlan ? 8 : 4;
         m_offset_ip  = 14+vlan_offset+mpls_offset;
         m_offset_l4 = m_offset_ip + IPV6_HDR_LEN;
         uint8_t tunnel_offset = mpls_offset;
@@ -1788,7 +1818,7 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
         if (vlan_offset==0 && mpls_offset ==0){
             memcpy(p,default_ipv6_header,sizeof(default_ipv6_header) );
         } else {
-            memcpy(p,default_ipv6_header,sizeof(12) );
+            memcpy(p,default_ipv6_header,12);
         }
 
         // Check MPLS
@@ -1808,14 +1838,8 @@ void CFlowTemplate::build_template_ip(CPerProfileCtx * pctx,
             memcpy(p+18, default_ipv6_header,ETH_HDR_LEN);
         }
 
-        if(vlan_offset==4){
-            const uint8_t next_vlan[2]={0x81,00};
-            memcpy(p+12+tunnel_offset,next_vlan,2);
-            VLANHeader vlan_head;
-            vlan_head.setVlanTag(m_tunnel_data.m_vlan);
-            vlan_head.setNextProtocolFromHostOrder(0x86dd);
-            memcpy(p+14+tunnel_offset,vlan_head.getPointer(),4);
-        }
+        if (vlan_offset)
+            write_astf_tags(p + 12 + tunnel_offset, m_tunnel_data, 0x86dd);
         memcpy(p+m_offset_ip,default_ipv6_header+14,sizeof(default_ipv6_header)-14);
         /* set default value */
         IPv6Header *ipv6=(IPv6Header *)(p+m_offset_ip);

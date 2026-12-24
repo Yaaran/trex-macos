@@ -699,7 +699,8 @@ class Port(object):
             
         
         # RX filter mode
-        info['rx_filter_mode'] = 'hardware match' if attr['rx_filter_mode'] == 'hw' else 'fetch all'
+        info['rx_filter_mode'] = {'hw': 'hardware match', 'sw': 'software match'}.get(
+            attr['rx_filter_mode'], 'fetch all')
 
         # pretty show per mode
         ether = attr['layer_cfg']['ether']
